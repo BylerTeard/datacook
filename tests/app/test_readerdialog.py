@@ -149,7 +149,7 @@ def test_reader_dialog_auto_detects_german_csv_and_shows_raw(
 ) -> None:
     csv_path = tmp_path / "erp.csv"
     csv_path.write_bytes(
-        "# metadata\nProdukt;Menge;Preis\nÄpfel;10;1,99\nÖl;3;12,50\n".encode("cp1252")
+        "# metadata\nProdukt;Menge;Preis\nÄpfel #1;10;1.001,99\nÖl;3;12,50\n".encode("cp1252")
     )
     dialog = ReaderDialog(real_app, sources.ReadCsv, str(csv_path))
     qtbot.addWidget(dialog)
@@ -157,15 +157,17 @@ def test_reader_dialog_auto_detects_german_csv_and_shows_raw(
         qtbot.waitUntil(lambda: dialog.viewer.holder.df is not None, timeout=5000)
         df = dialog.viewer.holder.df
         assert list(df.columns) == ["Produkt", "Menge", "Preis"]
-        assert df["Produkt"].tolist() == ["Äpfel", "Öl"]
-        assert df["Preis"].tolist() == [1.99, 12.5]
+        assert df["Produkt"].tolist() == ["Äpfel #1", "Öl"]
+        assert df["Preis"].tolist() == [1001.99, 12.5]
 
         params = dialog.params()
         assert isinstance(params, sources.ReadCsv.Params)
         assert params.sep == ";"
         assert params.decimal == ","
+        assert params.thousands == "."
         assert params.encoding == "iso-8859-1"
-        assert params.comment == "#"
+        assert params.skiprows == 1
+        assert params.comment is None
         assert dialog.form.get_section(MORE_OPTIONS).is_expanded()
 
         assert dialog.preview_tabs is not None

@@ -4920,8 +4920,8 @@ msgstr ""
 msgid "Comment character"
 msgstr ""
 
-#: datacook/engine/ops/sources.py:547
-msgid "Ignore lines starting with this character."
+#: datacook/engine/ops/sources.py:552
+msgid "Ignore this character and the rest of the line outside quoted fields."
 msgstr ""
 
 #: datacook/engine/ops/sources.py:559 datacook/engine/ops/sources.py:1269

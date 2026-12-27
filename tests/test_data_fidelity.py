@@ -465,7 +465,7 @@ def test_merge_with_keys_that_are_all_missing() -> None:
     assert result["b"].isna().all()
 
 
-# --- the index in Parquet and Feather files -----------------------------------------------
+# --- opening files ------------------------------------------------------------------------
 
 
 def opened(session: Session, path: pathlib.Path) -> pd.DataFrame:
@@ -478,6 +478,33 @@ def opened(session: Session, path: pathlib.Path) -> pd.DataFrame:
     assert head is not None
     pd.testing.assert_frame_equal(head, frame.head(2))
     return frame
+
+
+@pytest.mark.parametrize(
+    ("marker", "value"), [("#", "#ff0000"), ("%", "10% off"), (";", "red;blue")]
+)
+def test_csv_preamble_does_not_cut_values(
+    session: Session, tmp_path: pathlib.Path, marker: str, value: str
+) -> None:
+    path = tmp_path / "items.csv"
+    path.write_text(
+        f"\n{marker} export\n\n  {marker} v1\nitem,note,qty\n"
+        f'A,{value},3\nB,"x{marker}y",4\nC,{marker}ff0000,5\n',
+        encoding="utf-8",
+    )
+    frame = opened(session, path)
+    assert frame["note"].tolist() == [value, f"x{marker}y", f"{marker}ff0000"]
+    assert frame["qty"].tolist() == [3, 4, 5]
+
+
+def test_csv_comment_character_beyond_the_sample(session: Session, tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "issues.csv"
+    row = "1,Other,3\n"
+    prefix = "# issues\nid,title,qty\n" + row * (probe.SAMPLE_BYTES // len(row) + 1)
+    path.write_text(prefix + "2,Fix bug #12,4\n", encoding="utf-8")
+    frame = opened(session, path)
+    assert frame["title"].iloc[-1] == "Fix bug #12"
+    assert frame["qty"].iloc[-1] == 4
 
 
 @pytest.mark.parametrize("suffix", [".parquet", ".feather"])
