@@ -1111,13 +1111,19 @@ class Tools:
         notebook = issubclass(writer, NotebookWriter)
         if writer.id == "script" or notebook:
             values.setdefault("whole_tree", step is None)
-            node = self.node(step) if step else None
-        else:
-            node = self.step_or_current(step)
         try:
             params = writer.Params.model_validate(writer.options_for(file, values))
         except pydantic.ValidationError as e:
             raise ToolError(f"{writer.id} options: {validation_text(e)}") from None
+        if writer.id == "script" or notebook:
+            if step:
+                node = self.node(step)
+            elif getattr(params, "whole_tree", False):
+                node = None
+            else:
+                node = self.step_or_current(None)
+        else:
+            node = self.step_or_current(step)
         try:
             if node is None and issubclass(writer, NotebookWriter):  # the whole tree
                 files.write_text(file, writer.text(self.session, None))

@@ -682,3 +682,109 @@ def test_nlargest_nsmallest_work_on_arrow_temporal_columns(op, keep: str) -> Non
     # Plain df.nlargest / df.nsmallest in imported scripts still parses cleanly
     plain = f'df = df.{op.method}(2, columns=["v"], keep={keep!r})'
     assert _parse_one(plain) == op.record(n=2, columns=["v"], keep=keep)
+
+
+@pytest.mark.parametrize("target", ["integer", "signed", "unsigned"])
+def test_downcast_keeps_small_decimals_and_near_integers(target: str) -> None:
+    """#106: Downcast to integer does not truncate small floats within np.allclose tolerance."""
+    df = pd.DataFrame({
+        "small": pd.Series([1e-9, 3e-9, None], dtype="double[pyarrow]"),
+        "near": pd.Series([1.000000004, 2.0, None], dtype="double[pyarrow]"),
+        "whole": pd.Series([1.0, 2.0, None], dtype="double[pyarrow]"),
+    })
+    params = columns.Downcast.Params(columns=["small", "near", "whole"], downcast=target)  # ty: ignore[invalid-argument-type]
+    out = columns.Downcast.apply(params, df)
+    assert out["small"].tolist()[:2] == pytest.approx([1e-9, 3e-9])
+    assert str(out["small"].dtype) == "double[pyarrow]"
+    assert out["near"].tolist()[:2] == pytest.approx([1.000000004, 2.0])
+    assert str(out["near"].dtype) == "double[pyarrow]"
+    assert out["whole"].tolist()[:2] == [1, 2]
+    expected_whole_dtype = "uint8[pyarrow]" if target == "unsigned" else "int8[pyarrow]"
+    assert str(out["whole"].dtype) == expected_whole_dtype
+    code_text = columns.Downcast.to_code(params, ["df"], "df")
+    ns: dict = {"pd": pd, "df": df}
+    exec(code_text, ns)
+    pd.testing.assert_frame_equal(ns["df"], out)
+    assert _parse_one(code_text) == columns.Downcast.record(params)
+
+
+@pytest.mark.parametrize(
+    ("values", "expected", "dtype"),
+    [
+        (["1", "2"], [1, 2], "int8"),
+        (["1", "2", None], [1.0, 2.0, None], "float64"),
+        (["1.5", "2"], [1.5, 2.0], "float64"),
+        ([1, "2"], [1, 2], "int8"),
+    ],
+)
+def test_downcast_converts_number_strings_of_object_columns(
+    values: list, expected: list, dtype: str
+) -> None:
+    df = pd.DataFrame({"x": pd.Series(values, dtype=object)})
+    params = columns.Downcast.Params(columns=["x"])
+    out = columns.Downcast.apply(params, df)
+    pd.testing.assert_series_equal(out["x"], pd.Series(expected, dtype=dtype, name="x"))
+    ns: dict = {"pd": pd, "df": df}
+    exec(columns.Downcast.to_code(params, ["df"], "df"), ns)
+    pd.testing.assert_frame_equal(ns["df"], out)
+
+
+def test_downcast_float_roundtrips() -> None:
+    """`downcast='float'` stays on the plain `pd.to_numeric` form and round-trips."""
+    df = pd.DataFrame({"x": pd.Series([1.5, 2.5], dtype="double[pyarrow]")})
+    params = columns.Downcast.Params(columns=["x"], downcast="float")
+    out = columns.Downcast.apply(params, df)
+    code_text = columns.Downcast.to_code(params, ["df"], "df")
+    assert code_text == 'df = df.assign(**df[["x"]].apply(pd.to_numeric, downcast="float"))'
+    ns: dict = {"pd": pd, "df": df}
+    exec(code_text, ns)
+    pd.testing.assert_frame_equal(ns["df"], out)
+    assert _parse_one(code_text) == columns.Downcast.record(params)
+    # Old unguarded integer form is custom code now (different semantics on small floats)
+    old = 'df = df.assign(**df[["x"]].apply(pd.to_numeric, downcast="integer"))'
+    assert _parse_one(old).op_id == "custom_code"
+
+
+def test_convert_dtypes_numpy_nullable_with_arrow_temporal_and_decimal() -> None:
+    """#120: ConvertDtypes(numpy_nullable) skips Arrow types pandas cannot map."""
+    import datetime as dt
+    import decimal
+
+    df = pd.DataFrame({
+        "i": pd.Series([1, 2], dtype="int64[pyarrow]"),
+        "f": pd.Series([1.5, 2.5], dtype="double[pyarrow]"),
+        "s": pd.Series(["a", "b"], dtype="string[pyarrow]"),
+        "b": pd.Series([True, False], dtype="bool[pyarrow]"),
+        "ts": pd.Series(pd.to_datetime(["2024-01-01", "2024-01-02"])).astype(
+            "timestamp[us][pyarrow]"
+        ),
+        "ts_tz": pd.Series(pd.to_datetime(["2024-01-01", "2024-01-02"]).tz_localize("UTC")).astype(
+            "timestamp[us, tz=UTC][pyarrow]"
+        ),
+        "d": pd.Series([dt.date(2024, 1, 1), dt.date(2024, 1, 2)], dtype="date32[pyarrow]"),
+        "dec": pd.Series(
+            [decimal.Decimal("1.23"), decimal.Decimal("4.56")],
+            dtype=pd.ArrowDtype(pa.decimal128(10, 2)),
+        ),
+        "self": pd.Series([10, 20], dtype="int64[pyarrow]"),
+    })
+    params = columns.ConvertDtypes.Params(dtype_backend="numpy_nullable")
+    out = columns.ConvertDtypes.apply(params, df)
+    assert str(out["i"].dtype) == "Int64"
+    assert str(out["f"].dtype) == "Float64"
+    assert str(out["s"].dtype) == "string"
+    assert str(out["b"].dtype) == "boolean"
+    assert str(out["self"].dtype) == "Int64"
+    assert str(out["ts"].dtype) == "timestamp[us][pyarrow]"
+    assert str(out["ts_tz"].dtype) == "timestamp[us, tz=UTC][pyarrow]"
+    assert str(out["d"].dtype) == "date32[day][pyarrow]"
+    assert str(out["dec"].dtype) == "decimal128(10, 2)[pyarrow]"
+    code_text = columns.ConvertDtypes.to_code(params, ["df"], "df")
+    ns: dict = {"pd": pd, "df": df}
+    exec(code_text, ns)
+    pd.testing.assert_frame_equal(ns["df"], out)
+    assert _parse_one(code_text) == columns.ConvertDtypes.record(params)
+    # Duplicate column names also work position-by-position
+    dup = pd.concat([df[["i", "ts"]], df[["i"]]], axis=1)
+    dup_out = columns.ConvertDtypes.apply(params, dup)
+    assert [str(t) for t in dup_out.dtypes] == ["Int64", "timestamp[us][pyarrow]", "Int64"]

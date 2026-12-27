@@ -9,11 +9,12 @@ import pytest
 
 from datacook.engine import Session, default_ops, parser, timecol
 from datacook.engine.frames import Column
-from datacook.engine.ops import OpError, sources
-from datacook.engine.ops.dates import DatetimeParts, RoundTime, ToDatetime, TzLocalize
+from datacook.engine.ops import OpError, columns, sources
+from datacook.engine.ops.dates import DatetimeParts, RoundTime, Strftime, ToDatetime, TzLocalize
 from datacook.engine.ops.strings import ChangeCase, Extract, FilterText, Test
 from datacook.engine.ops.timeseries import (
     DetectGaps,
+    Diff,
     Resample,
     Rolling,
     SecondsSinceStart,
@@ -238,3 +239,130 @@ def test_time_column_from_steps() -> None:
         )
         assert timecol.time_column(session, renamed.id) == "gone"  # not computed: trusted
     assert timecol.time_fields(Rolling.Params) == ["time_column"]
+
+
+@pytest.mark.parametrize("fmt", ["%H:%M:%S", "%Y%m%d_%H%M%S", "%H:%M:%S.%f"])
+def test_strftime_matches_numpy_on_arrow_timestamps(fmt: str) -> None:
+    """#107: `%S` does not print fractions and `%f` is formatted on Arrow timestamp columns."""
+    numpy_df = pd.DataFrame({
+        "t": pd.to_datetime(["2024-01-02 10:00:10", None]),
+        "tz": pd.to_datetime(["2024-01-02 10:00:10", None]).tz_localize("Europe/Berlin"),
+    })
+    arrow_df = numpy_df.convert_dtypes(dtype_backend="pyarrow")
+    params = Strftime.Params(columns=["t", "tz"], date_format=fmt)
+    expected = Strftime.apply(params, numpy_df)
+    actual = Strftime.apply(params, arrow_df)
+    assert actual["t"].iloc[0] == expected["t"].iloc[0]
+    assert actual["tz"].iloc[0] == expected["tz"].iloc[0]
+    assert pd.isna(actual["t"].iloc[1])
+    code = Strftime.to_code(params, ["df"], "df")
+    assert "pd.DatetimeIndex(" in code
+    ns: dict = {"pd": pd, "df": arrow_df}
+    exec(code, ns)
+    pd.testing.assert_frame_equal(ns["df"], actual)
+    parsed = parser.parse(code, default_ops(), ["df"])
+    assert parsed.records == [Strftime.record(params)]
+
+
+def test_strftime_keeps_arrow_path_for_plain_and_escaped_formats() -> None:
+    """Formats without Arrow-incompatible directives stay on `.dt.strftime`."""
+    for fmt in ("%Y-%m-%d", "%d.%m.%Y %H:%M", "%%S"):
+        code = Strftime.to_code(Strftime.Params(columns=["t"], date_format=fmt), ["df"], "df")
+        assert ".dt.strftime(" in code
+
+
+def test_detect_gaps_across_missing_times() -> None:
+    """#109: A gap next to one or more missing timestamps starts a new segment."""
+    times = [
+        "2024-01-01 00:00",
+        "2024-01-01 00:01",
+        None,
+        "2024-01-01 05:00",
+        "2024-01-01 05:01",
+    ]
+    df = pd.DataFrame({"t": pd.to_datetime(times)}).convert_dtypes(dtype_backend="pyarrow")
+    params = DetectGaps.Params(time_column="t", max_gap="2min")
+    out = DetectGaps.apply(params, df)
+    assert out["segment"].tolist() == [1, 1, 1, 2, 2]
+    code = DetectGaps.to_code(params, ["df"], "df")
+    ns: dict = {"pd": pd, "df": df}
+    exec(code, ns)
+    pd.testing.assert_frame_equal(ns["df"], out)
+    assert parser.parse(code, default_ops(), ["df"]).records == [DetectGaps.record(params)]
+    # Leading missing values do not create a spurious gap before the first valid row
+    leading = pd.DataFrame({"t": pd.to_datetime([None, "2024-01-01 00:00", "2024-01-01 00:01"])})
+    assert DetectGaps.apply(params, leading)["segment"].tolist() == [1, 1, 1]
+
+
+@pytest.mark.parametrize(
+    ("dtype", "expected", "expected_dtype"),
+    [
+        ("int64[pyarrow]", [pd.NA, -2, 4], "int64[pyarrow]"),
+        ("uint8[pyarrow]", [pd.NA, -2, 4], "int64[pyarrow]"),
+        ("uint64[pyarrow]", [pd.NA, -2, 4], "int64[pyarrow]"),
+        ("UInt8", [pd.NA, -2, 4], "Int64"),
+        ("uint8", [float("nan"), -2.0, 4.0], "float64"),
+    ],
+)
+def test_diff_widens_unsigned_and_small_integers(
+    dtype: str, expected: list, expected_dtype: str
+) -> None:
+    """#121: Diff on unsigned and small integer columns neither overflows nor wraps."""
+    df = pd.DataFrame({"x": pd.Series([3, 1, 5], dtype=dtype)})
+    params = Diff.Params(columns=["x"], suffix="_diff")
+    out = Diff.apply(params, df)
+    assert str(out["x"].dtype) == dtype  # source column untouched
+    assert str(out["x_diff"].dtype) == expected_dtype
+    assert pd.isna(out["x_diff"].iloc[0])
+    assert out["x_diff"].iloc[1:].tolist() == expected[1:]
+    code = Diff.to_code(params, ["df"], "df")
+    ns: dict = {"pd": pd, "df": df}
+    exec(code, ns)
+    pd.testing.assert_frame_equal(ns["df"], out)
+    assert parser.parse(code, default_ops(), ["df"]).records == [Diff.record(params)]
+
+
+@pytest.mark.parametrize(
+    ("code", "params"),
+    [
+        ('df = df.assign(x_diff=df["x"].diff())', {"columns": ["x"], "suffix": "_diff"}),
+        ('df = df.assign(x=df["x"].diff(), y=df["y"].diff())', {"columns": ["x", "y"]}),
+        (
+            'df = df.assign(**{"a b": df["a b"].diff(periods=2)})',
+            {"columns": ["a b"], "periods": 2},
+        ),
+        (
+            'df = df.copy(deep=False)\ndf["self"] = df["self"].diff()',
+            {"columns": ["self"]},
+        ),
+    ],
+)
+def test_plain_diff_is_recognised(code: str, params: dict) -> None:
+    """Scripts have the plain call, also those exported before `Diff` widened integers."""
+    assert parser.parse(code, default_ops(), ["df"]).records == [Diff.record(**params)]
+    script = f'df = pd.read_csv("a.csv")\n\n{code}'
+    assert [r.op_id for r in parser.parse(script, default_ops()).records] == ["read_csv", "diff"]
+
+
+@pytest.mark.parametrize("code", ["df = df.diff()", 'df = df.assign(x=df["x"].diff().abs())'])
+def test_other_diff_calls_stay_custom_code(code: str) -> None:
+    assert [r.op_id for r in parser.parse(code, default_ops(), ["df"]).records] == ["custom_code"]
+
+
+@pytest.mark.parametrize(
+    "dtype", ["int64[pyarrow]", "double[pyarrow]", "int64", "float64", "Int64", "datetime64[us]"]
+)
+def test_diff_is_the_plain_call_for_usual_types(dtype: str) -> None:
+    df = pd.DataFrame({"x": pd.Series([3, 1, 5]).astype(dtype)})
+    out = Diff.apply(Diff.Params(columns=["x"]), df)
+    pd.testing.assert_series_equal(out["x"], df["x"].diff())
+
+
+def test_diff_after_downcast_small_signed_int() -> None:
+    """#121: Diff after Downcast (int8[pyarrow]) handles jumps larger than 127."""
+    small = pd.DataFrame({"x": [100, -100]}).astype("int64[pyarrow]")
+    downcast = columns.Downcast.apply(columns.Downcast.Params(columns=["x"]), small)
+    assert str(downcast["x"].dtype) == "int8[pyarrow]"
+    out = Diff.apply(Diff.Params(columns=["x"]), downcast)
+    assert pd.isna(out["x"].iloc[0])
+    assert out["x"].iloc[1] == -200

@@ -884,3 +884,43 @@ def test_column_named_self(case: str, numeric_frame: pd.DataFrame) -> None:
     pd.testing.assert_frame_equal(namespace["df"], applied)
     parsed = parser.parse(code, default_ops(), inputs=names)
     assert parsed.records == [op.record(params)]
+
+
+def test_pca_custom_prefix_avoids_overwriting_and_roundtrips() -> None:
+    """#114: PCA and ApplyModel(PCA) accept a custom prefix so two PCA steps can coexist."""
+    df = pd.DataFrame({
+        "a": [1.0, 2.0, 3.0, 5.0],
+        "b": [2.0, 1.0, 4.0, 3.0],
+        "c": [1.0, 0.0, 1.0, 7.0],
+        "d": [3.0, 3.0, 1.0, 2.0],
+    })
+    first = estimators.PCA.apply(estimators.PCA.Params(columns=["a", "b"], n_components=1), df)
+    second_params = estimators.PCA.Params(columns=["c", "d"], n_components=1, prefix="cd_pc")
+    second = estimators.PCA.apply(second_params, first)
+    assert list(second.columns) == ["a", "b", "c", "d", "pc1", "cd_pc1"]
+    pd.testing.assert_series_equal(second["pc1"], first["pc1"])
+
+    code = estimators.PCA.to_code(second_params, ["df"], "df")
+    ns: dict = {"df": first}
+    exec("\n".join([*estimators.PCA.imports_for(second_params), code]), ns)
+    pd.testing.assert_frame_equal(ns["df"], second)
+    assert parser.parse(code, default_ops(), inputs=["df"]).records == [
+        estimators.PCA.record(second_params)
+    ]
+
+    # ApplyModel with PCA also supports custom prefix and round-trips
+    apply_params = estimators.ApplyModel.Params(
+        columns=["c", "d"], estimator="PCA", n_components=2, prefix="m_pc"
+    )
+    applied = estimators.ApplyModel.apply(apply_params, first, df)
+    assert list(applied.columns) == ["a", "b", "c", "d", "pc1", "m_pc1", "m_pc2"]
+    apply_code = estimators.ApplyModel.to_code(apply_params, ["df", "df_train"], "df")
+    ns2: dict = {"df": first, "df_train": df}
+    exec("\n".join([*estimators.ApplyModel.imports_for(apply_params), apply_code]), ns2)
+    pd.testing.assert_frame_equal(ns2["df"], applied)
+    assert parser.parse(apply_code, default_ops(), inputs=["df", "df_train"]).records == [
+        estimators.ApplyModel.record(apply_params)
+    ]
+
+    with pytest.raises(pydantic.ValidationError):
+        estimators.PCA.Params(columns=["a", "b"], n_components=1, prefix="")

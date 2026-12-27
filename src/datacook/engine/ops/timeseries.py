@@ -8,6 +8,7 @@ plain pandas expressions here. See `datacook.engine.timecol` for the time column
 
 from typing import TYPE_CHECKING, Any, Literal, Self
 lazy import ast
+lazy import copy
 
 from pydantic import Field, field_validator, model_validator
 lazy import pandas as pd
@@ -436,7 +437,8 @@ class DetectGaps(base.Op):
         frame = inputs[0]
         _check_column(frame, params.time_column)
         gap = pd.Timedelta(params.max_gap) if isinstance(params.max_gap, str) else params.max_gap
-        jumps = frame[params.time_column].diff().gt(gap).fillna(False).astype("int64")
+        times = frame[params.time_column]
+        jumps = (times - times.ffill().shift()).gt(gap).fillna(False).astype("int64")
         return base.assign_columns(frame, {params.name: jumps.cumsum() + 1})
 
     @classmethod
@@ -448,7 +450,10 @@ class DetectGaps(base.Op):
             else base.literal(params.max_gap)
         )
         time = series.column_code(var, params.time_column)
-        expr = f'{time}.diff().gt({gap}).fillna(False).astype("int64").cumsum() + 1'
+        expr = (
+            f"({time} - {time}.ffill().shift()).gt({gap}).fillna(False)"
+            '.astype("int64").cumsum() + 1'
+        )
         return series.assign_code(var, output, {params.name: expr})
 
     @classmethod
@@ -671,6 +676,27 @@ class Shift(series.SeriesOp):
         return super().match_expr(node, var)
 
 
+def _widened_code(col: str) -> str:
+    """Code of a column with integers as 64-bit signed ones of the same backend."""
+    return (
+        f"({col}.astype("
+        f'"int64[pyarrow]" if isinstance({col}.dtype, pd.ArrowDtype) '
+        f'else "Int64" if isinstance({col}.dtype, pd.api.extensions.ExtensionDtype) '
+        f'else "int64"'
+        f") if pd.api.types.is_integer_dtype({col}.dtype) else {col})"
+    )
+
+
+def _widen_diffs[T: ast.AST](code: T) -> T:
+    """A copy with each `df["x"].diff(...)` as the code `Diff` generates."""
+    code = copy.deepcopy(code)
+    for node in ast.walk(code):
+        match node:
+            case ast.Attribute(value=ast.Subscript() as column, attr="diff"):
+                node.value = ast.parse(_widened_code(ast.unparse(column)), mode="eval").body
+    return code
+
+
 class Diff(series.SeriesOp):
     id = "diff"
     column_kinds = ("number", "datetime", "timedelta")
@@ -682,6 +708,49 @@ class Diff(series.SeriesOp):
 
     class Params(series.ColumnParams):
         periods: int = Field(1, title=N_("Rows"))
+
+    @classmethod
+    def series(cls, params: Params, frame: Frame, column: str) -> pd.Series:
+        source = frame[column]
+        if pd.api.types.is_integer_dtype(source.dtype):
+            dtype = (
+                "int64[pyarrow]"
+                if isinstance(source.dtype, pd.ArrowDtype)
+                else "Int64"
+                if isinstance(source.dtype, pd.api.extensions.ExtensionDtype)
+                else "int64"
+            )
+            source = source.astype(dtype)
+        return cls.call(params, source)
+
+    @classmethod
+    def expr(cls, params: Params, var: str, column: str) -> str:
+        return cls.call_code(params, _widened_code(series.column_code(var, column)))
+
+    @classmethod
+    def from_code(cls, stmt: ast.stmt, bound: Mapping[str, Any]) -> base.Match | None:
+        # The plain `df["x"].diff()` is this op, too. The dtype isn't known here, but the
+        # results only differ for small and unsigned integers, where the plain call
+        # overflows or wraps around, and in the width of an integer result.
+        # Limits of the step: uint64 values from 2**63 on don't fit, and a sparse integer
+        # column gets dense.
+        return super().from_code(_widen_diffs(stmt), bound)
+
+    @classmethod
+    def from_block(cls, stmts: Sequence[ast.stmt], bound: Mapping[str, Any]) -> base.Match | None:
+        return super().from_block([_widen_diffs(stmt) for stmt in stmts], bound)
+
+    @classmethod
+    def match_expr(cls, node: ast.expr, var: str) -> tuple[str, dict[str, Any]] | None:
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            parent = node.func.value
+            if isinstance(parent, ast.IfExp):
+                node = ast.Call(
+                    func=ast.Attribute(value=parent.orelse, attr=node.func.attr, ctx=ast.Load()),
+                    args=node.args,
+                    keywords=node.keywords,
+                )
+        return super().match_expr(node, var)
 
 
 class PctChange(series.SeriesOp):
