@@ -732,6 +732,8 @@ class Diff(series.SeriesOp):
         # The plain `df["x"].diff()` is this op, too. The dtype isn't known here, but the
         # results only differ for small and unsigned integers, where the plain call
         # overflows or wraps around, and in the width of an integer result.
+        # Limits of the step: uint64 values from 2**63 on don't fit, and a sparse integer
+        # column gets dense.
         return super().from_code(_widen_diffs(stmt), bound)
 
     @classmethod
