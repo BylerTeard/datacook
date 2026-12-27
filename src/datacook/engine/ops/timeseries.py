@@ -635,6 +635,41 @@ class Shift(series.SeriesOp):
         periods: int = Field(1, title=N_("Rows"))
         fill_value: float | None = Field(None, title=N_("Value for new cells"))
 
+    @staticmethod
+    def _needs_fractional_fill(params: Params) -> bool:
+        return params.periods != 0 and values.is_fraction(params.fill_value)
+
+    @classmethod
+    def series(cls, params: Params, frame: Frame, column: str) -> pd.Series:
+        source = frame[column]
+        if cls._needs_fractional_fill(params) and pd.api.types.is_integer_dtype(source.dtype):
+            source = source.mul(1.0)
+        return cls.call(params, source)
+
+    @classmethod
+    def expr(cls, params: Params, var: str, column: str) -> str:
+        source = series.column_code(var, column)
+        if cls._needs_fractional_fill(params):
+            source = (
+                f"({source}.mul(1.0) if pd.api.types.is_integer_dtype({source}.dtype) "
+                f"else {source})"
+            )
+        return cls.call_code(params, source)
+
+    @classmethod
+    def match_expr(cls, node: ast.expr, var: str) -> tuple[str, dict[str, Any]] | None:
+        # Unwrap the conditional for the usual call matcher. ColumnOp.from_code
+        # checks that the entire expression can be regenerated from the params.
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            parent = node.func.value
+            if isinstance(parent, ast.IfExp):
+                node = ast.Call(
+                    func=ast.Attribute(value=parent.orelse, attr=node.func.attr, ctx=ast.Load()),
+                    args=node.args,
+                    keywords=node.keywords,
+                )
+        return super().match_expr(node, var)
+
 
 class Diff(series.SeriesOp):
     id = "diff"

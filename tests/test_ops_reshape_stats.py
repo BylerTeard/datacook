@@ -74,6 +74,31 @@ def test_concat_recipe_keeps_inputs(session: Session) -> None:
     assert session.materialize(added[-1].id)["a"].tolist() == [3, 3, 1, 2]
 
 
+@pytest.mark.parametrize(
+    ("input_dtype", "output_dtype"),
+    [("int64[pyarrow]", "double[pyarrow]"), ("Int64", "Float64"), ("int64", "float64")],
+)
+@pytest.mark.parametrize("suffix", ["", "_previous"])
+def test_shift_preserves_fractional_fill(input_dtype: str, output_dtype: str, suffix: str) -> None:
+    frame = pd.DataFrame({"value": pd.Series([1, 2, 3], dtype=input_dtype)})
+    params = timeseries.Shift.Params(columns=["value"], fill_value=0.5, suffix=suffix)
+    result = timeseries.Shift.apply(params, frame)
+    pd.testing.assert_series_equal(
+        result[f"value{suffix}"],
+        pd.Series([0.5, 1.0, 2.0], dtype=output_dtype, name=f"value{suffix}"),
+    )
+    if suffix:
+        pd.testing.assert_series_equal(result["value"], frame["value"])
+
+    code = timeseries.Shift.to_code(params, ["df"], "out")
+    namespace = {"df": frame, "pd": pd}
+    exec(code, namespace)
+    pd.testing.assert_frame_equal(namespace["out"], result)
+    assert _parse_one(code) == timeseries.Shift.record(
+        columns=["value"], fill_value=0.5, suffix=suffix
+    )
+
+
 # --- reshape ---------------------------------------------------------------------------------
 
 
