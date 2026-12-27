@@ -627,3 +627,45 @@ async def test_group_ops_are_tools_like_every_op(agent: Agent, csv: pathlib.Path
     assert result["steps"][1]["columns"] == {"added": {"price_share": "double"}}
     code = (await agent.call("code"))["code"]
     assert 'df.groupby(["region"])["price"].transform("sum")' in code
+
+
+async def test_save_whole_tree_false_without_step_uses_current_step(
+    agent: Agent, tmp_path: pathlib.Path
+) -> None:
+    """#151: save with whole_tree=False and no step writes only the current step's path."""
+    added = await agent.call(
+        "batch",
+        steps=[
+            {"op": "inline_data", "params": {"data": {"a": [1, 2]}}, "name": "raw"},
+            {"op": "head", "params": {"n": 1}, "name": "left", "inputs": "raw"},
+            {"op": "tail", "params": {"n": 1}, "name": "right", "inputs": "raw"},
+        ],
+    )
+    right_id = added["steps"][2]["id"]
+
+    # Default (no step, no options): whole tree, both branches, no step in answer
+    for name, fmt in [("all.py", None), ("all.ipynb", None), ("all_m.py", "marimo")]:
+        kwargs: dict[str, Any] = {"path": str(tmp_path / name)}
+        if fmt:
+            kwargs["format"] = fmt
+        res = await agent.call("save", **kwargs)
+        assert "step" not in res
+        text = (tmp_path / name).read_text()
+        assert ".head(" in text
+        assert ".tail(" in text
+
+    # whole_tree=False (and string "false") without step: only current branch, step reported
+    for opt_val in (False, "false"):
+        for name, fmt in [
+            (f"one_{opt_val}.py", None),
+            (f"one_{opt_val}.ipynb", None),
+            (f"one_{opt_val}_m.py", "marimo"),
+        ]:
+            kwargs = {"path": str(tmp_path / name), "options": {"whole_tree": opt_val}}
+            if fmt:
+                kwargs["format"] = fmt
+            res = await agent.call("save", **kwargs)
+            assert res["step"] == right_id
+            text = (tmp_path / name).read_text()
+            assert ".tail(" in text
+            assert ".head(" not in text

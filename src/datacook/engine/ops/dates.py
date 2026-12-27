@@ -1,5 +1,6 @@
 """Date and time ops: convert to datetime, parts, format, time zones, rounding."""
 
+import re
 from typing import TYPE_CHECKING, Any, Literal
 lazy import ast
 
@@ -187,46 +188,19 @@ class DatetimeParts(base.Op):
         return series.confirm(cls, params, [var], output, stmt)
 
 
-class Strftime(series.SeriesOp):
-    id = "dt_strftime"
-    title = _("Date / time to text")
-    description = _("Format date / time values as text (strftime format).")
-    category = categories.DATETIME
-    icon = "mdi.calendar-text"
-    accessor = "dt"
-    rowwise = "datetime"
-    method = "strftime"
-    positional = ("date_format",)
-
-    class Params(series.ColumnParams):
-        date_format: str = Field(
-            "%Y-%m-%d", title=N_("Format"), min_length=1, examples=["%d.%m.%Y %H:%M"]
-        )
-
-
-def _ambiguous() -> Any:
-    return Field(
-        "raise",
-        title=N_("Ambiguous times"),
-        description=N_("Times that occur twice when daylight saving time ends."),
-    )
-
-
-def _nonexistent() -> Any:
-    return Field(
-        "raise",
-        title=N_("Nonexistent times"),
-        description=N_("Times skipped when daylight saving time starts."),
-    )
+_ARROW_STRFTIME_DIFFERS = re.compile(r"(?<!%)(?:%%)*%(?:[-_0^#]|[STXcrfs])")
+"""Directives Arrow's `strftime` formats differently from Python (`%S`/`%T` print fractions,
+`%f`/`%s`/`%-d` stay literal, `%X`/`%c`/`%r` can include `%S`)."""
 
 
 class DstSeriesOp(series.SeriesOp):
-    """A `.dt` call with the options `ambiguous` / `nonexistent` (daylight saving time).
+    """A `.dt` call that falls back to `pd.DatetimeIndex` for options Arrow lacks or differs on.
 
-    pandas implements some of them only for numpy datetimes (on arrow timestamps
-    `tz_localize` has no `"NaT"`, rounding none at all). With those (`numpy_only()`), the
-    call goes through `pd.DatetimeIndex(df["t"])`, numpy datetimes for every column
-    backend (the result is a numpy column then):
+    pandas implements some `.dt` options only for numpy datetimes (on arrow timestamps
+    `tz_localize` has no `"NaT"`, rounding none at all, and Arrow's `strftime` prints
+    fractional seconds for `%S` and leaves `%f` literal). With those (`numpy_only()`),
+    the call goes through `pd.DatetimeIndex(df["t"])`, numpy datetimes for every column
+    backend:
 
         df = df.assign(t=pd.DatetimeIndex(df["t"]).floor("1h", ambiguous="NaT"))
     """
@@ -261,6 +235,42 @@ class DstSeriesOp(series.SeriesOp):
                 dt = ast.Attribute(column, "dt", ast.Load())
                 node = ast.Call(ast.Attribute(dt, name, ast.Load()), node.args, node.keywords)
         return super().match_expr(node, var)
+
+
+class Strftime(DstSeriesOp):
+    id = "dt_strftime"
+    title = _("Date / time to text")
+    description = _("Format date / time values as text (strftime format).")
+    category = categories.DATETIME
+    icon = "mdi.calendar-text"
+    rowwise = "datetime"
+    method = "strftime"
+    positional = ("date_format",)
+
+    class Params(series.ColumnParams):
+        date_format: str = Field(
+            "%Y-%m-%d", title=N_("Format"), min_length=1, examples=["%d.%m.%Y %H:%M"]
+        )
+
+    @classmethod
+    def numpy_only(cls, params: Params) -> bool:
+        return bool(_ARROW_STRFTIME_DIFFERS.search(params.date_format))
+
+
+def _ambiguous() -> Any:
+    return Field(
+        "raise",
+        title=N_("Ambiguous times"),
+        description=N_("Times that occur twice when daylight saving time ends."),
+    )
+
+
+def _nonexistent() -> Any:
+    return Field(
+        "raise",
+        title=N_("Nonexistent times"),
+        description=N_("Times skipped when daylight saving time starts."),
+    )
 
 
 class TzLocalize(DstSeriesOp):

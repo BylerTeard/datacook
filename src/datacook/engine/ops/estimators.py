@@ -141,6 +141,12 @@ class _TransformerOptions(base.Params):
 
 class _PCAOptions(base.Params):
     n_components: int = Field(2, title=N_("Components"), ge=1, json_schema_extra=_when("PCA"))
+    prefix: str = Field(
+        "pc",
+        title=N_("Prefix of the new columns"),
+        min_length=1,
+        json_schema_extra=_when("PCA"),
+    )
     whiten: bool = Field(False, title=N_("Whiten"), json_schema_extra=_when("PCA"))
     replace: bool = Field(
         False,
@@ -257,8 +263,21 @@ def _extract_suffix(input_cols: Sequence[str], target_cols: Sequence[str]) -> st
     return suffixes.pop() if len(suffixes) == 1 else None
 
 
-def _pc_columns(n_components: int) -> list[str]:
-    return [f"pc{i}" for i in range(1, n_components + 1)]
+def _pc_columns(n_components: int, prefix: str = "pc") -> list[str]:
+    return [f"{prefix}{i}" for i in range(1, n_components + 1)]
+
+
+def _extract_pc_prefix(target_cols: Sequence[str], n_components: int) -> str | None:
+    if len(target_cols) != n_components or not target_cols:
+        return None
+    prefixes: set[str] = set()
+    for i, col in enumerate(target_cols, 1):
+        suffix = str(i)
+        if not col.endswith(suffix):
+            return None
+        prefixes.add(col[: -len(suffix)])
+    prefix = prefixes.pop() if len(prefixes) == 1 else None
+    return prefix or None
 
 
 def _assign_dataframe_code(
@@ -648,8 +667,8 @@ class PCA(base.Op):
         return _pca_kwargs(params)
 
     @classmethod
-    def _pc_columns(cls, n_components: int) -> list[str]:
-        return _pc_columns(n_components)
+    def _pc_columns(cls, n_components: int, prefix: str = "pc") -> list[str]:
+        return _pc_columns(n_components, prefix)
 
     @classmethod
     def apply(cls, params: Params, *inputs: Frame) -> Frame:
@@ -663,7 +682,11 @@ class PCA(base.Op):
             )
         estimator = _make_estimator("PCA", cls._estimator_kwargs(params))
         values = estimator.fit_transform(_as_float_array(frame, params.columns))
-        pcs = pd.DataFrame(values, columns=cls._pc_columns(params.n_components), index=frame.index)
+        pcs = pd.DataFrame(
+            values,
+            columns=cls._pc_columns(params.n_components, params.prefix),
+            index=frame.index,
+        )
         base_frame = frame.drop(columns=params.columns) if params.replace else frame
         return base.assign_columns(base_frame, pcs)
 
@@ -676,7 +699,7 @@ class PCA(base.Op):
             var,
             output,
             f"{est}.fit_transform({var}[{cols}]{_TO_NUMPY_CALL})",
-            cls._pc_columns(params.n_components),
+            cls._pc_columns(params.n_components, params.prefix),
             drop_cols=params.columns if params.replace else None,
         )
 
@@ -689,7 +712,10 @@ class PCA(base.Op):
         if est_name != "PCA" or not set(est_kwargs) <= {"n_components", "whiten", "random_state"}:
             return None
         n_components = est_kwargs.get("n_components")
-        if not isinstance(n_components, int) or target_cols != cls._pc_columns(n_components):
+        if not isinstance(n_components, int):
+            return None
+        prefix = _extract_pc_prefix(target_cols, n_components)
+        if prefix is None:
             return None
         replace = dropped_cols is not None
         if replace and dropped_cols != input_cols:
@@ -697,6 +723,7 @@ class PCA(base.Op):
         params = cls.Params(
             columns=input_cols,
             n_components=n_components,
+            prefix=prefix,
             whiten=est_kwargs.get("whiten", False),
             replace=replace,
             random_state=est_kwargs.get("random_state", 0),
@@ -871,7 +898,11 @@ class ApplyModel(base.Op):
         except ValueError as e:
             raise base.OpError(str(e)) from e
         if params.estimator == "PCA":
-            pcs = pd.DataFrame(values, columns=_pc_columns(params.n_components), index=target.index)
+            pcs = pd.DataFrame(
+                values,
+                columns=_pc_columns(params.n_components, params.prefix),
+                index=target.index,
+            )
             base_frame = target.drop(columns=params.columns) if params.replace else target
             return base.assign_columns(base_frame, pcs)
         result = pd.DataFrame(
@@ -907,7 +938,7 @@ class ApplyModel(base.Op):
                 target_var,
                 output,
                 f"{model_var}.transform({target_var}[{cols}]{_TO_NUMPY_CALL})",
-                _pc_columns(params.n_components),
+                _pc_columns(params.n_components, params.prefix),
                 drop_cols=params.columns if params.replace else None,
             )
         else:
@@ -1017,7 +1048,10 @@ class ApplyModel(base.Op):
             if not set(est_kwargs) <= {"n_components", "whiten", "random_state"}:
                 return None
             n_components = est_kwargs.get("n_components")
-            if not isinstance(n_components, int) or out_cols != _pc_columns(n_components):
+            if not isinstance(n_components, int):
+                return None
+            prefix = _extract_pc_prefix(out_cols, n_components)
+            if prefix is None:
                 return None
             replace = dropped_cols is not None
             if replace and dropped_cols != train_cols:
@@ -1026,6 +1060,7 @@ class ApplyModel(base.Op):
                 "columns": train_cols,
                 "estimator": "PCA",
                 "n_components": n_components,
+                "prefix": prefix,
                 "whiten": est_kwargs.get("whiten", False),
                 "replace": replace,
                 "random_state": est_kwargs.get("random_state", 0),

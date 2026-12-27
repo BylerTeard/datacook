@@ -48,8 +48,24 @@ GOLDEN = {
     "select_dtypes": 'df = df.select_dtypes(include=["number"])',
     "select_dtypes_exclude": 'df = df.select_dtypes(exclude=["number", "category"])',
     "convert_dtypes": 'df = df.convert_dtypes(dtype_backend="pyarrow")',
-    "convert_dtypes_numpy": 'df = df.convert_dtypes(dtype_backend="numpy_nullable")',
-    "downcast": 'df = df.assign(**df[["k", "i"]].apply(pd.to_numeric, downcast="integer"))',
+    "convert_dtypes_numpy": (
+        "df = df.copy(deep=False)\n"
+        "for i, column in df.set_axis(range(df.shape[1]), axis=1).items():\n"
+        "    if not isinstance(column.dtype, pd.ArrowDtype)"
+        " or str(column.dtype.pyarrow_dtype) in (\n"
+        '        "int8", "int16", "int32", "int64",\n'
+        '        "uint8", "uint16", "uint32", "uint64",\n'
+        '        "bool", "float", "double", "string", "large_string",\n'
+        "    ):\n"
+        '        df.isetitem(i, column.convert_dtypes(dtype_backend="numpy_nullable"))'
+    ),
+    "downcast": (
+        'df = df.assign(**df[["k", "i"]].apply(\n'
+        '    lambda s: pd.to_numeric(s, downcast="integer")\n'
+        "    if s.dropna().eq(s.dropna().round()).all()\n"
+        "    else s\n"
+        "))"
+    ),
     "duplicate_columns": 'df = df.assign(**df[["x", "s"]].add_suffix("_copy"))',
     "combine_columns": (
         "df = df.assign(\n"

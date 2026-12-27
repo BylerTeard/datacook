@@ -420,14 +420,14 @@ GOLDEN = {
     "seconds_since_start": 'df = df.assign(secs=(df["t"] - df["t"].min()).dt.total_seconds())',
     "detect_gaps": (
         "df = df.assign(\n"
-        '    segment=df["t"].diff().gt(pd.Timedelta("30s")).fillna(False).astyp'
-        'e("int64").cumsum() + 1,\n'
+        '    segment=(df["t"] - df["t"].ffill().shift()).gt(pd.Timedelta("30s")).'
+        'fillna(False).astype("int64").cumsum() + 1,\n'
         ")"
     ),
     "detect_gaps_numeric": (
         "df = df.assign(\n"
-        '    part=df["epoch"].diff().gt(100.0).fillna(False).astype("int64").cu'
-        "msum() + 1,\n"
+        '    part=(df["epoch"] - df["epoch"].ffill().shift()).gt(100.0).fillna(Fa'
+        'lse).astype("int64").cumsum() + 1,\n'
         ")"
     ),
     "rolling": 'df = df.assign(x_avg=df["x"].rolling(3).mean())',
@@ -447,7 +447,18 @@ GOLDEN = {
         ")"
     ),
     "shift": 'df = df.assign(x_next=df["x"].shift(periods=-1, fill_value=0.0))',
-    "diff": 'df = df.assign(x_diff=df["x"].diff(), t_diff=df["t"].diff())',
+    "diff": (
+        "df = df.assign(\n"
+        '    x_diff=(df["x"].astype("int64[pyarrow]" if isinstance(df["x"].dtype,'
+        ' pd.ArrowDtype) else "Int64" if isinstance(df["x"].dtype, pd.api.extensi'
+        'ons.ExtensionDtype) else "int64") if pd.api.types.is_integer_dtype(df["x'
+        '"].dtype) else df["x"]).diff(),\n'
+        '    t_diff=(df["t"].astype("int64[pyarrow]" if isinstance(df["t"].dtype,'
+        ' pd.ArrowDtype) else "Int64" if isinstance(df["t"].dtype, pd.api.extensi'
+        'ons.ExtensionDtype) else "int64") if pd.api.types.is_integer_dtype(df["t'
+        '"].dtype) else df["t"]).diff(),\n'
+        ")"
+    ),
     "pct_change": 'df = df.assign(x=df["x"].pct_change(periods=2))',
     "tolerance_bands": (
         "df = df.assign(\n"

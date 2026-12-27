@@ -11,7 +11,7 @@ lazy import pyarrow as pa
 lazy import pyarrow.compute as pc
 
 from datacook.engine import categories
-from datacook.engine.ops import base, expressions, series
+from datacook.engine.ops import base, expressions, series, values
 from datacook.i18n import N_, _
 
 
@@ -322,6 +322,38 @@ class SelectDtypes(base.CallOp):
         return series.confirm(cls, match.params, [frame.id], assign[0], stmt)
 
 
+NULLABLE_ARROW_TYPES = (
+    "int8",
+    "int16",
+    "int32",
+    "int64",
+    "uint8",
+    "uint16",
+    "uint32",
+    "uint64",
+    "bool",
+    "float",
+    "double",
+    "string",
+    "large_string",
+)
+"""Arrow types that pandas' `convert_dtypes(dtype_backend="numpy_nullable")` maps."""
+_NULLABLE_ARROW_SET = frozenset(NULLABLE_ARROW_TYPES)
+_NULLABLE_LOOP = (
+    f"for i, column in {values.NUMBERED.format(var='{out}')}.items():\n"
+    "    if not isinstance(column.dtype, pd.ArrowDtype) or str(column.dtype.pyarrow_dtype) in (\n"
+    '        "int8", "int16", "int32", "int64",\n'
+    '        "uint8", "uint16", "uint32", "uint64",\n'
+    '        "bool", "float", "double", "string", "large_string",\n'
+    "    ):\n"
+    '        {out}.isetitem(i, column.convert_dtypes(dtype_backend="numpy_nullable"))'
+)
+
+
+def _is_nullable_convertible(dtype: Any) -> bool:
+    return not isinstance(dtype, pd.ArrowDtype) or str(dtype.pyarrow_dtype) in _NULLABLE_ARROW_SET
+
+
 class ConvertDtypes(base.CallOp):
     id = "convert_dtypes"
     title = _("Infer data types")
@@ -336,6 +368,48 @@ class ConvertDtypes(base.CallOp):
 
     class Params(base.Params):
         dtype_backend: Literal["pyarrow", "numpy_nullable"] = Field("pyarrow", title=N_("Backend"))
+
+    @classmethod
+    def apply(cls, params: Params, *inputs: Frame) -> Frame:
+        if params.dtype_backend != "numpy_nullable":
+            return super().apply(params, *inputs)
+        frame = inputs[0]
+        converted = {
+            i: column.convert_dtypes(dtype_backend="numpy_nullable")
+            for i, column in values.numbered(frame).items()
+            if _is_nullable_convertible(column.dtype)
+        }
+        return values.set_by_position(frame, converted)
+
+    @classmethod
+    def to_code(cls, params: Params, inputs: Sequence[str], output: str) -> str:
+        if params.dtype_backend != "numpy_nullable":
+            return super().to_code(params, inputs, output)
+        loop = _NULLABLE_LOOP.format(out=output)
+        return f"{output} = {inputs[0]}.copy(deep=False)\n{loop}"
+
+    @classmethod
+    def from_code(cls, stmt: ast.stmt, bound: Mapping[str, Any]) -> base.Match | None:
+        found = super().from_code(stmt, bound)
+        if found is None or cast("ConvertDtypes.Params", found.params).dtype_backend != "pyarrow":
+            return None
+        return found
+
+    @classmethod
+    def from_block(cls, stmts: Sequence[ast.stmt], bound: Mapping[str, Any]) -> base.Match | None:
+        found = super().from_block(stmts, bound)
+        if found is not None:
+            return found
+        copy = base.assignment(stmts[0]) if len(stmts) == 2 else None  # noqa: PLR2004
+        match copy:
+            case (output, ast.Call(func=ast.Attribute(value=ast.Name(id=frame)))) if frame in bound:
+                pass
+            case _:
+                return None
+        params = cls.Params(dtype_backend="numpy_nullable")
+        if not base.same_block(stmts, cls.to_code(params, [frame], output)):
+            return None
+        return base.Match(params, (frame,), output)
 
 
 class Downcast(base.Op):
@@ -355,14 +429,32 @@ class Downcast(base.Op):
     @classmethod
     def apply(cls, params: Params, *inputs: Frame) -> Frame:
         frame = inputs[0]
-        part = frame[params.columns].apply(pd.to_numeric, downcast=params.downcast)
+        if params.downcast == "float":
+            part = frame[params.columns].apply(pd.to_numeric, downcast="float")
+        else:
+            part = frame[params.columns].apply(
+                lambda s: (
+                    pd.to_numeric(s, downcast=params.downcast)
+                    if s.dropna().eq(s.dropna().round()).all()
+                    else s
+                )
+            )
         return base.assign_columns(frame, part)
 
     @classmethod
     def to_code(cls, params: Params, inputs: Sequence[str], output: str) -> str:
         frame = inputs[0]
         part = f"{frame}[{base.literal(params.columns)}]"
-        call = f"{part}.apply(pd.to_numeric, downcast={base.literal(params.downcast)})"
+        if params.downcast == "float":
+            call = f'{part}.apply(pd.to_numeric, downcast="float")'
+        else:
+            call = (
+                f"{part}.apply(\n"
+                f"    lambda s: pd.to_numeric(s, downcast={base.literal(params.downcast)})\n"
+                f"    if s.dropna().eq(s.dropna().round()).all()\n"
+                f"    else s\n"
+                f")"
+            )
         if base.SELF in params.columns:
             return base.assign_frame_block(frame, output, params.columns, call)
         return f"{output} = {frame}.assign(**{call})"
@@ -387,16 +479,31 @@ class Downcast(base.Op):
             and isinstance(sub.value, ast.Name)
             and sub.value.id == frame
             and len(call.args) == 1
-            and base.dotted_name(call.args[0]) == "pd.to_numeric"
-            and [k.arg for k in call.keywords] == ["downcast"]
         ):
+            return None
+        downcast_expr: ast.expr | None = None
+        if base.dotted_name(call.args[0]) == "pd.to_numeric" and [k.arg for k in call.keywords] == [
+            "downcast"
+        ]:
+            downcast_expr = call.keywords[0].value
+        elif (
+            not call.keywords
+            and isinstance(lam := call.args[0], ast.Lambda)
+            and isinstance(lam.body, ast.IfExp)
+            and isinstance(inner := lam.body.body, ast.Call)
+            and base.dotted_name(inner.func) == "pd.to_numeric"
+            and [k.arg for k in inner.keywords] == ["downcast"]
+        ):
+            downcast_expr = inner.keywords[0].value
+        if downcast_expr is None:
             return None
         try:
             columns = base.literal_value(sub.slice)
-            downcast = base.literal_value(call.keywords[0].value)
+            downcast = base.literal_value(downcast_expr)
         except ValueError:
             return None
-        return base.Match(cls.Params(columns=columns, downcast=downcast), (frame,), output)
+        params = cls.Params(columns=columns, downcast=downcast)
+        return series.confirm(cls, params, [frame], output, stmt)
 
 
 class DuplicateColumns(base.Op):
