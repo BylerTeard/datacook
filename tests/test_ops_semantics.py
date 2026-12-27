@@ -708,6 +708,27 @@ def test_downcast_keeps_small_decimals_and_near_integers(target: str) -> None:
     assert _parse_one(code_text) == columns.Downcast.record(params)
 
 
+@pytest.mark.parametrize(
+    ("values", "expected", "dtype"),
+    [
+        (["1", "2"], [1, 2], "int8"),
+        (["1", "2", None], [1.0, 2.0, None], "float64"),
+        (["1.5", "2"], [1.5, 2.0], "float64"),
+        ([1, "2"], [1, 2], "int8"),
+    ],
+)
+def test_downcast_converts_number_strings_of_object_columns(
+    values: list, expected: list, dtype: str
+) -> None:
+    df = pd.DataFrame({"x": pd.Series(values, dtype=object)})
+    params = columns.Downcast.Params(columns=["x"])
+    out = columns.Downcast.apply(params, df)
+    pd.testing.assert_series_equal(out["x"], pd.Series(expected, dtype=dtype, name="x"))
+    ns: dict = {"pd": pd, "df": df}
+    exec(columns.Downcast.to_code(params, ["df"], "df"), ns)
+    pd.testing.assert_frame_equal(ns["df"], out)
+
+
 def test_downcast_float_roundtrips() -> None:
     """`downcast='float'` stays on the plain `pd.to_numeric` form and round-trips."""
     df = pd.DataFrame({"x": pd.Series([1.5, 2.5], dtype="double[pyarrow]")})

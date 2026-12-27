@@ -62,8 +62,8 @@ GOLDEN = {
     "downcast": (
         'df = df.assign(**df[["k", "i"]].apply(\n'
         '    lambda s: pd.to_numeric(s, downcast="integer")\n'
-        "    if s.dropna().eq(s.dropna().round()).all()\n"
-        "    else s\n"
+        "    if (n := pd.to_numeric(s)).dropna().eq(n.dropna().round()).all()\n"
+        "    else n\n"
         "))"
     ),
     "duplicate_columns": 'df = df.assign(**df[["x", "s"]].add_suffix("_copy"))',

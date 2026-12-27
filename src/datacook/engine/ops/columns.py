@@ -435,8 +435,8 @@ class Downcast(base.Op):
             part = frame[params.columns].apply(
                 lambda s: (
                     pd.to_numeric(s, downcast=params.downcast)
-                    if s.dropna().eq(s.dropna().round()).all()
-                    else s
+                    if (n := pd.to_numeric(s)).dropna().eq(n.dropna().round()).all()
+                    else n
                 )
             )
         return base.assign_columns(frame, part)
@@ -451,8 +451,8 @@ class Downcast(base.Op):
             call = (
                 f"{part}.apply(\n"
                 f"    lambda s: pd.to_numeric(s, downcast={base.literal(params.downcast)})\n"
-                f"    if s.dropna().eq(s.dropna().round()).all()\n"
-                f"    else s\n"
+                f"    if (n := pd.to_numeric(s)).dropna().eq(n.dropna().round()).all()\n"
+                f"    else n\n"
                 f")"
             )
         if base.SELF in params.columns:

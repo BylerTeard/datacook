@@ -8,6 +8,7 @@ plain pandas expressions here. See `datacook.engine.timecol` for the time column
 
 from typing import TYPE_CHECKING, Any, Literal, Self
 lazy import ast
+lazy import copy
 
 from pydantic import Field, field_validator, model_validator
 lazy import pandas as pd
@@ -675,6 +676,27 @@ class Shift(series.SeriesOp):
         return super().match_expr(node, var)
 
 
+def _widened_code(col: str) -> str:
+    """Code of a column with integers as 64-bit signed ones of the same backend."""
+    return (
+        f"({col}.astype("
+        f'"int64[pyarrow]" if isinstance({col}.dtype, pd.ArrowDtype) '
+        f'else "Int64" if isinstance({col}.dtype, pd.api.extensions.ExtensionDtype) '
+        f'else "int64"'
+        f") if pd.api.types.is_integer_dtype({col}.dtype) else {col})"
+    )
+
+
+def _widen_diffs[T: ast.AST](code: T) -> T:
+    """A copy with each `df["x"].diff(...)` as the code `Diff` generates."""
+    code = copy.deepcopy(code)
+    for node in ast.walk(code):
+        match node:
+            case ast.Attribute(value=ast.Subscript() as column, attr="diff"):
+                node.value = ast.parse(_widened_code(ast.unparse(column)), mode="eval").body
+    return code
+
+
 class Diff(series.SeriesOp):
     id = "diff"
     column_kinds = ("number", "datetime", "timedelta")
@@ -703,15 +725,18 @@ class Diff(series.SeriesOp):
 
     @classmethod
     def expr(cls, params: Params, var: str, column: str) -> str:
-        col = series.column_code(var, column)
-        source = (
-            f"({col}.astype("
-            f'"int64[pyarrow]" if isinstance({col}.dtype, pd.ArrowDtype) '
-            f'else "Int64" if isinstance({col}.dtype, pd.api.extensions.ExtensionDtype) '
-            f'else "int64"'
-            f") if pd.api.types.is_integer_dtype({col}.dtype) else {col})"
-        )
-        return cls.call_code(params, source)
+        return cls.call_code(params, _widened_code(series.column_code(var, column)))
+
+    @classmethod
+    def from_code(cls, stmt: ast.stmt, bound: Mapping[str, Any]) -> base.Match | None:
+        # The plain `df["x"].diff()` is this op, too. The dtype isn't known here, but the
+        # results only differ for small and unsigned integers, where the plain call
+        # overflows or wraps around, and in the width of an integer result.
+        return super().from_code(_widen_diffs(stmt), bound)
+
+    @classmethod
+    def from_block(cls, stmts: Sequence[ast.stmt], bound: Mapping[str, Any]) -> base.Match | None:
+        return super().from_block([_widen_diffs(stmt) for stmt in stmts], bound)
 
     @classmethod
     def match_expr(cls, node: ast.expr, var: str) -> tuple[str, dict[str, Any]] | None:

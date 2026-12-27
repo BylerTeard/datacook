@@ -322,6 +322,42 @@ def test_diff_widens_unsigned_and_small_integers(
     assert parser.parse(code, default_ops(), ["df"]).records == [Diff.record(params)]
 
 
+@pytest.mark.parametrize(
+    ("code", "params"),
+    [
+        ('df = df.assign(x_diff=df["x"].diff())', {"columns": ["x"], "suffix": "_diff"}),
+        ('df = df.assign(x=df["x"].diff(), y=df["y"].diff())', {"columns": ["x", "y"]}),
+        (
+            'df = df.assign(**{"a b": df["a b"].diff(periods=2)})',
+            {"columns": ["a b"], "periods": 2},
+        ),
+        (
+            'df = df.copy(deep=False)\ndf["self"] = df["self"].diff()',
+            {"columns": ["self"]},
+        ),
+    ],
+)
+def test_plain_diff_is_recognised(code: str, params: dict) -> None:
+    """Scripts have the plain call, also those exported before `Diff` widened integers."""
+    assert parser.parse(code, default_ops(), ["df"]).records == [Diff.record(**params)]
+    script = f'df = pd.read_csv("a.csv")\n\n{code}'
+    assert [r.op_id for r in parser.parse(script, default_ops()).records] == ["read_csv", "diff"]
+
+
+@pytest.mark.parametrize("code", ["df = df.diff()", 'df = df.assign(x=df["x"].diff().abs())'])
+def test_other_diff_calls_stay_custom_code(code: str) -> None:
+    assert [r.op_id for r in parser.parse(code, default_ops(), ["df"]).records] == ["custom_code"]
+
+
+@pytest.mark.parametrize(
+    "dtype", ["int64[pyarrow]", "double[pyarrow]", "int64", "float64", "Int64", "datetime64[us]"]
+)
+def test_diff_is_the_plain_call_for_usual_types(dtype: str) -> None:
+    df = pd.DataFrame({"x": pd.Series([3, 1, 5]).astype(dtype)})
+    out = Diff.apply(Diff.Params(columns=["x"]), df)
+    pd.testing.assert_series_equal(out["x"], df["x"].diff())
+
+
 def test_diff_after_downcast_small_signed_int() -> None:
     """#121: Diff after Downcast (int8[pyarrow]) handles jumps larger than 127."""
     small = pd.DataFrame({"x": [100, -100]}).astype("int64[pyarrow]")
