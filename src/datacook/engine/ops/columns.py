@@ -354,7 +354,7 @@ def _is_nullable_convertible(dtype: Any) -> bool:
     return not isinstance(dtype, pd.ArrowDtype) or str(dtype.pyarrow_dtype) in _NULLABLE_ARROW_SET
 
 
-class ConvertDtypes(base.CallOp):
+class ConvertDtypes(base.DtypeBackendCall):
     id = "convert_dtypes"
     title = _("Infer data types")
     description = _(
@@ -364,10 +364,13 @@ class ConvertDtypes(base.CallOp):
     category = categories.CONVERSION
     icon = "mdi.auto-fix"
     method = "convert_dtypes"
-    always = ("dtype_backend",)
 
     class Params(base.Params):
-        dtype_backend: Literal["pyarrow", "numpy_nullable"] = Field("pyarrow", title=N_("Backend"))
+        dtype_backend: Literal["pyarrow", "numpy_nullable"] | None = Field(
+            "pyarrow",
+            title=N_("Backend"),
+            json_schema_extra={"choices": base.PANDAS_BACKEND_CHOICES},
+        )
 
     @classmethod
     def apply(cls, params: Params, *inputs: Frame) -> Frame:
@@ -391,7 +394,10 @@ class ConvertDtypes(base.CallOp):
     @classmethod
     def from_code(cls, stmt: ast.stmt, bound: Mapping[str, Any]) -> base.Match | None:
         found = super().from_code(stmt, bound)
-        if found is None or cast("ConvertDtypes.Params", found.params).dtype_backend != "pyarrow":
+        if (
+            found is None
+            or cast("ConvertDtypes.Params", found.params).dtype_backend == "numpy_nullable"
+        ):
             return None
         return found
 

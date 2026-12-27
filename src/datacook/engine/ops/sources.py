@@ -221,12 +221,15 @@ _PARQUET_ENGINES: list[JsonValue] = [
 _RENAME_COLS_STR = ".rename(columns=str)"
 
 
-def _dtype_backend_field() -> Any:
+def _dtype_backend_field(*, pandas_default: bool = False) -> Any:
+    hints: dict[str, JsonValue] = (
+        {"choices": base.PANDAS_BACKEND_CHOICES} if pandas_default else dict(DTYPE_BACKEND_HINTS)
+    )
     return Field(
         "pyarrow",
         title=N_("Data types"),
         description=N_("Storage backend for the loaded columns."),
-        json_schema_extra=dict(DTYPE_BACKEND_HINTS),
+        json_schema_extra=hints,
     )
 
 
@@ -316,14 +319,13 @@ def _csv_prefix_head(  # noqa: PLR0911
     return None
 
 
-class ReadOp(base.CallOp):
+class ReadOp(base.DtypeBackendCall):
     """A reader: a source op with file extensions (the format registry looks them up)."""
 
     n_inputs = 0
     category = categories.SOURCE
     icon = "mdi.file-table-outline"
     positional: ClassVar[tuple[str, ...]] = ("path",)
-    always: ClassVar[tuple[str, ...]] = ("dtype_backend",)
     extensions: ClassVar[tuple[str, ...]] = ()
     format_id: ClassVar[str] = ""
     supports_file_compression: ClassVar[bool] = False
@@ -418,7 +420,7 @@ class ReadCsv(ReadOp):
             ge=1,
             json_schema_extra={"none_text": N_("None")},
         )
-        dtype_backend: DtypeBackend = _dtype_backend_field()
+        dtype_backend: DtypeBackend | None = _dtype_backend_field(pandas_default=True)
         # --- advanced options ----------------------------------------------------------
         thousands: str | None = Field(
             None,
@@ -891,7 +893,7 @@ class ReadParquet(_FrameFileOp):
             description=N_("Subset of columns to read (leave empty to read all columns)."),
             json_schema_extra={"widget": "file_columns", "empty_as_none": True},
         )
-        dtype_backend: DtypeBackend = _dtype_backend_field()
+        dtype_backend: DtypeBackend | None = _dtype_backend_field(pandas_default=True)
         engine: ParquetEngine | None = Field(
             None,
             title=N_("Engine"),
@@ -982,7 +984,7 @@ class ReadFeather(_FrameFileOp):
             description=N_("Subset of columns to read (leave empty to read all columns)."),
             json_schema_extra={"widget": "file_columns", "empty_as_none": True},
         )
-        dtype_backend: DtypeBackend = _dtype_backend_field()
+        dtype_backend: DtypeBackend | None = _dtype_backend_field(pandas_default=True)
         use_threads: bool = Field(
             True,
             title=N_("Use multiple threads"),
@@ -1206,7 +1208,7 @@ class ReadJson(ReadOp):
             description=N_("Character encoding of the file (Auto uses UTF-8)."),
             json_schema_extra={"choices": _CSV_ENCODINGS, "editable": True},
         )
-        dtype_backend: DtypeBackend = _dtype_backend_field()
+        dtype_backend: DtypeBackend | None = _dtype_backend_field(pandas_default=True)
         # --- advanced options ----------------------------------------------------------
         compression: CompressionMode = Field(
             "infer",
@@ -1410,7 +1412,7 @@ class ReadExcel(ReadOp):
             ge=1,
             json_schema_extra={"none_text": N_("None")},
         )
-        dtype_backend: DtypeBackend = _dtype_backend_field()
+        dtype_backend: DtypeBackend | None = _dtype_backend_field(pandas_default=True)
         # --- advanced options ----------------------------------------------------------
         usecols: str | list[str] | list[int] | None = Field(
             None,
@@ -1654,7 +1656,7 @@ class ReadClipboard(ReadOp):
             description=N_("Row containing column names (0-based, after skipped rows)."),
             json_schema_extra={"widget": "csv_header"},
         )
-        dtype_backend: DtypeBackend = _dtype_backend_field()
+        dtype_backend: DtypeBackend | None = _dtype_backend_field(pandas_default=True)
         # --- advanced options ----------------------------------------------------------
         thousands: str | None = Field(
             None,
