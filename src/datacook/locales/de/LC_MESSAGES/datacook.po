@@ -2985,6 +2985,11 @@ msgstr "Lokal mitgelieferter Beispieldatensatz."
 msgid "Online sample dataset (fetched on demand)."
 msgstr "Online-Beispieldatensatz (wird bei Bedarf geladen)."
 
+#: datacook/app/widgets/savepath.py:44
+#, python-brace-format
+msgid "{name} already exists. Do you want to replace it?"
+msgstr "{name} ist bereits vorhanden. Datei ersetzen?"
+
 #: datacook/app/widgets/startscreen.py:217
 #, python-brace-format
 msgid "Not found: {path}"

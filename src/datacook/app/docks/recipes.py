@@ -18,8 +18,8 @@
   steps whose code did not run yet.
 
 Dialogs are replaceable hooks on `RecipeController` (`ask_text`, `ask_paths`,
-`ask_save_path`, `ask_targets`, `confirm`, `ask_code_trust`), so tests run without modal
-dialogs.
+`ask_save_path`, `confirm_overwrite`, `ask_targets`, `confirm`, `ask_code_trust`), so tests
+run without modal dialogs.
 """
 
 import pathlib
@@ -36,6 +36,7 @@ from datacook.engine.recipes import RecipeError, RecipeLibrary
 from datacook.i18n import _
 lazy from datacook.app.docks.nodetree import node_label
 lazy from datacook.app.widgets.codetrust import ask_code_trust
+lazy from datacook.app.widgets.savepath import ask_overwrite, confirmed_save_path
 lazy from datacook.core.application import DATA_DIR
 lazy from datacook.engine.formats import FormatRegistry
 
@@ -80,6 +81,7 @@ class RecipeController(QtCore.QObject):
         self.ask_text: Callable[[str, str, str], str | None] = self._ask_text
         self.ask_paths: Callable[[str, str], list[str]] = self._ask_paths
         self.ask_save_path: Callable[[str, str], str | None] = self._ask_save_path
+        self.confirm_overwrite: Callable[[pathlib.Path], bool] = self._confirm_overwrite
         self.ask_targets: Callable[[Recipe], list[str] | None] = self._ask_targets
         self.confirm: Callable[[str], bool] = self._confirm
         self.ask_code_trust: Callable[[list[trust.CodeStep], str, bool], TrustChoice] = (
@@ -353,12 +355,14 @@ class RecipeController(QtCore.QObject):
 
     def export(self, path: pathlib.Path, dest: str | pathlib.Path | None = None) -> bool:
         if dest is None:
-            dest = self.ask_save_path(str(_("Export recipe")), _filter())
-            if not dest:
+            chosen = self.ask_save_path(str(_("Export recipe")), _filter())
+            dest = confirmed_save_path(chosen, (recipes.SUFFIX,), self.confirm_overwrite)
+            if dest is None:
                 return False
-        dest = pathlib.Path(dest)
-        if dest.suffix != recipes.SUFFIX:
-            dest = dest.with_name(dest.name + recipes.SUFFIX)
+        else:
+            dest = pathlib.Path(dest)
+            if dest.suffix != recipes.SUFFIX:
+                dest = dest.with_name(dest.name + recipes.SUFFIX)
         try:
             recipes.load(path, self.library.registry).save(dest)
         except (RecipeError, OSError) as e:
@@ -391,6 +395,9 @@ class RecipeController(QtCore.QObject):
             self.parent_widget(), title, "", filters
         )
         return path or None
+
+    def _confirm_overwrite(self, path: pathlib.Path) -> bool:
+        return ask_overwrite(self.parent_widget(), path)
 
     def _ask_code_trust(
         self, steps: list[trust.CodeStep], source: str, allow_hold: bool

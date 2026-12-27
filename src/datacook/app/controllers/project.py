@@ -30,9 +30,9 @@
   code…") runs them. Saving a
   project without blocked steps approves its code.
 
-Every dialog is a replaceable hook (`ask_open_path`, `ask_save_path`, `confirm_discard`,
-`ask_save_changes`, `exec_dialog`, `ask_writer_params`, `ask_code_trust`), so tests drive
-the controller without modal dialogs.
+Every dialog is a replaceable hook (`ask_open_path`, `ask_save_path`, `confirm_overwrite`,
+`confirm_discard`, `ask_save_changes`, `exec_dialog`, `ask_writer_params`, `ask_code_trust`),
+so tests drive the controller without modal dialogs.
 """
 
 import pathlib
@@ -49,6 +49,7 @@ lazy from datacook.app.widgets.codetrust import ask_code_trust
 lazy from datacook.app.widgets.paramsform import ParamsForm
 lazy from datacook.app.widgets.readerdialog import ReaderDialog
 lazy from datacook.app.widgets.sampledialog import SampleDatasetDialog
+lazy from datacook.app.widgets.savepath import ask_overwrite, confirmed_save_path
 lazy from datacook.engine import edits, files, notebooks, project, trust
 lazy from datacook.engine.formats import COMPRESSION_EXTENSIONS, FormatRegistry
 lazy from datacook.engine.ops.sources import ReadVegaDataset
@@ -99,6 +100,7 @@ class ProjectController(QtCore.QObject):
         self.ask_save_changes: Callable[[], SaveChoice] = self._ask_save_changes
         self.ask_open_path: Callable[[str, str], str | None] = self._ask_open_path
         self.ask_save_path: Callable[[str, str], str | None] = self._ask_save_path
+        self.confirm_overwrite: Callable[[pathlib.Path], bool] = self._confirm_overwrite
         self.exec_dialog: Callable[[QtWidgets.QDialog], bool] = self._exec_dialog
         self.ask_writer_params: Callable[[type[Writer], pathlib.Path], Params | None] = (
             self._ask_writer_params
@@ -271,11 +273,9 @@ class ProjectController(QtCore.QObject):
         if path is None:
             filters = _filter(_("DataCook project"), (PROJECT_SUFFIX,))
             chosen = self.ask_save_path(str(_("Save project")), filters)
-            if not chosen:
+            path = confirmed_save_path(chosen, (PROJECT_SUFFIX,), self.confirm_overwrite)
+            if path is None:
                 return False
-            path = pathlib.Path(chosen)
-            if not path.suffix:
-                path = path.with_suffix(PROJECT_SUFFIX)
         return self._write_project(pathlib.Path(path))
 
     def _write_project(self, path: pathlib.Path) -> bool:
@@ -449,11 +449,9 @@ class ProjectController(QtCore.QObject):
         if path is None:
             title = str(_("Export {title}")).format(title=writer.title)
             chosen = self.ask_save_path(title, _filter(writer.title, writer.extensions))
-            if not chosen:
+            path = confirmed_save_path(chosen, writer.extensions, self.confirm_overwrite)
+            if path is None:
                 return False
-            path = pathlib.Path(chosen)
-            if not path.suffix:
-                path = path.with_suffix(writer.extensions[0])
         target = pathlib.Path(path)
         session = cast("Session", self.app.session)
         try:
@@ -489,11 +487,14 @@ class ProjectController(QtCore.QObject):
         if path is None:
             title = str(_("Export {title}")).format(title=writer.title)
             chosen = self.ask_save_path(title, _filter(writer.title, writer.extensions))
-            if not chosen:
+            path = confirmed_save_path(
+                chosen,
+                writer.extensions,
+                self.confirm_overwrite,
+                compressed=writer.supports_file_compression,
+            )
+            if path is None:
                 return False
-            path = pathlib.Path(chosen)
-            if not path.suffix:
-                path = path.with_suffix(writer.extensions[0])
         if params is None:
             params = self.ask_writer_params(writer, pathlib.Path(path))
             if params is None:
@@ -542,11 +543,9 @@ class ProjectController(QtCore.QObject):
             chosen = self.ask_save_path(
                 str(_("Export script")), _filter(_("Python script"), (".py",))
             )
-            if not chosen:
+            path = confirmed_save_path(chosen, (".py",), self.confirm_overwrite)
+            if path is None:
                 return False
-            path = pathlib.Path(chosen)
-            if not path.suffix:
-                path = path.with_suffix(".py")
         target = pathlib.Path(path)
         script = self.app.session.render_code(None if whole_tree else [node_id], plots=True)  # ty: ignore[invalid-argument-type]
         try:
@@ -599,6 +598,9 @@ class ProjectController(QtCore.QObject):
             self.parent_widget(), title, self._start_dir(), filters
         )
         return path or None
+
+    def _confirm_overwrite(self, path: pathlib.Path) -> bool:
+        return ask_overwrite(self.parent_widget(), path)
 
     @staticmethod
     def _exec_dialog(dialog: QtWidgets.QDialog) -> bool:

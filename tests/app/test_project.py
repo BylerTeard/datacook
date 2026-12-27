@@ -4,7 +4,7 @@ import pathlib
 from typing import TYPE_CHECKING
 
 import pandas as pd
-from prettyqt.qt import QtGui
+from prettyqt.qt import QtGui, QtWidgets
 import pytest
 
 from datacook.app.controllers import AppController
@@ -21,9 +21,6 @@ from tests.app.conftest import check_invariant
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-
-    from prettyqt.qt import QtWidgets
-
 
 DATA = pd.DataFrame({"a": [3, 1, 2, 5], "b": ["x", "y", "z", "w"]})
 
@@ -75,6 +72,72 @@ def test_project_save_new_open_round_trip(
     assert not app.commands.can_undo()
     assert app.state.current == before[-1][0]
     assert ctl.recent_files()[0] == str(path)
+
+
+@pytest.mark.parametrize("suffix", [".datacook", ".csv", ".py", ".ipynb"])
+def test_declining_overwrite_after_adding_suffix(
+    real_app: AppController, ctl: ProjectController, tmp_path: pathlib.Path, suffix: str
+) -> None:
+    real_app.state.current = real_app.commands.add_node(sources.InlineData.record(data={"a": [1]}))
+    ctl.ask_save_path = lambda _title, _filters: str(tmp_path / "sales")
+    target = tmp_path / f"sales{suffix}"
+    target.write_text("original")
+    questions = []
+
+    def decline(path: pathlib.Path) -> bool:
+        questions.append(path)
+        return False
+
+    ctl.confirm_overwrite = decline
+    save = {
+        ".datacook": ctl.save_as,
+        ".csv": lambda: ctl.export_data("csv", params=WriteCsv.Params()),
+        ".py": ctl.export_script,
+        ".ipynb": lambda: ctl.export_notebook("ipynb"),
+    }
+    assert not save[suffix]()
+    assert questions == [target]
+    assert target.read_text() == "original"
+    assert ctl.path is None
+    assert ctl.dirty
+
+
+def test_overwrite_question_defaults_to_no(ctl: ProjectController, monkeypatch) -> None:
+    def question(_parent, _title, text, _buttons, default):
+        assert "sales.datacook" in text
+        assert default == QtWidgets.QMessageBox.StandardButton.No
+        return default
+
+    monkeypatch.setattr(QtWidgets.QMessageBox, "question", question)
+    assert not ctl.confirm_overwrite(pathlib.Path("sales.datacook"))
+
+
+def test_save_as_appends_extension_to_dotted_name_and_only_asks_for_changed_path(
+    ctl: ProjectController, tmp_path: pathlib.Path
+) -> None:
+    chosen = tmp_path / "sales.2024"
+    target = tmp_path / "sales.2024.datacook"
+    target.write_text("original")
+    ctl.ask_save_path = lambda _title, _filters: str(chosen)
+    ctl.confirm_overwrite = lambda path: path == target
+    assert ctl.save_as()
+    assert ctl.path == target
+    assert target.read_text() != "original"
+    assert not chosen.exists()
+
+    # The file dialog already checked this exact path.
+    ctl.ask_save_path = lambda _title, _filters: str(target)
+    ctl.confirm_overwrite = lambda _path: pytest.fail("unexpected second confirmation")
+    assert ctl.save_as()
+
+
+def test_export_preserves_compressed_extension(ctl: ProjectController, tmp_path, qtbot) -> None:
+    ctl.app.state.current = ctl.app.commands.add_node(sources.InlineData.record(data={"a": [1]}))
+    target = tmp_path / "sales.TSV.gz"
+    ctl.ask_save_path = lambda _title, _filters: str(target)
+    with qtbot.waitSignal(ctl.exported) as signal:
+        assert ctl.export_data("csv", params=WriteCsv.Params())
+    assert signal.args == [target]
 
 
 def test_unsaved_changes_ask_before_discarding(

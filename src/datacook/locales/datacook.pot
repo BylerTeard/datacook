@@ -2864,6 +2864,11 @@ msgstr ""
 msgid "Online sample dataset (fetched on demand)."
 msgstr ""
 
+#: datacook/app/widgets/savepath.py:44
+#, python-brace-format
+msgid "{name} already exists. Do you want to replace it?"
+msgstr ""
+
 #: datacook/app/widgets/startscreen.py:217
 #, python-brace-format
 msgid "Not found: {path}"
