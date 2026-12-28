@@ -5,10 +5,11 @@ Joining columns as text is "Combine columns" (`ops/columns.py`).
 """
 
 import ast
+import copy
 import re
 from typing import TYPE_CHECKING, Any, Literal, Self
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 lazy import pandas as pd
 
 from datacook.engine import categories, frames
@@ -61,6 +62,15 @@ class Strip(TextOp):
 def _needs_python_regex(pat: str) -> bool:
     """RE2 uses ASCII character classes and does not support look-around."""
     return re.search(r"\\[bBdDsSwW]|\(\?<?[=!]", pat) is not None
+
+
+def _matches_nothing(pat: str) -> bool:
+    """Whether `pat` can match without taking a character (`||`, `x*`, `^`)."""
+    try:
+        found = re.compile(pat)
+    except re.error:
+        return False  # a pattern only RE2 knows, or an invalid one
+    return any(not m.group() for text in ("", "a 1,|\n") for m in found.finditer(text))
 
 
 def _regex_kwargs(pat: str) -> dict[str, int]:
@@ -541,6 +551,11 @@ class Split(_ExpandOp):
             description=N_("Default: the column name and '_'."),
         )
 
+        @field_validator("pat", mode="before")
+        @classmethod
+        def _empty_is_whitespace(cls, value: Any) -> Any:
+            return None if value == "" else value
+
     @classmethod
     def python_strings(cls, params: Params) -> bool:
         # str.split has no flags argument to bypass Arrow's ASCII character classes.
@@ -558,10 +573,42 @@ class Split(_ExpandOp):
         kwargs: dict[str, Any] = {}
         if params.n != -1:
             kwargs["n"] = params.n
-        if params.regex:
-            kwargs["regex"] = True
+        if params.regex or len(params.pat or " ") > 1:  # pandas takes a longer one for a regex
+            kwargs["regex"] = params.regex
         kwargs["expand"] = True
         return args, kwargs
+
+    @classmethod
+    def apply(cls, params: Any, *inputs: Frame) -> Frame:
+        dtype = inputs[0].dtypes.get(params.column)
+        if (
+            params.regex
+            and params.pat is not None
+            and isinstance(dtype, pd.ArrowDtype)
+            and not cls.python_strings(params)
+            and _matches_nothing(params.pat)
+        ):
+            msg = (
+                f"the regular expression {params.pat!r} also matches where there is no text, and"
+                " Arrow would never come to an end. If it is no regular expression, turn the"
+                " option off"
+            )
+            raise base.OpError(msg)
+        return super().apply(params, *inputs)
+
+    @classmethod
+    def from_code(cls, stmt: ast.stmt, bound: Mapping[str, Any]) -> base.Match | None:
+        """`str.split("a.c", ...)` without `regex` is a regular expression in pandas."""
+        stmt = copy.deepcopy(stmt)
+        for node in ast.walk(stmt):
+            match node:
+                case ast.Call(
+                    func=ast.Attribute(attr="split"),
+                    args=[ast.Constant(value=str(pat))],
+                    keywords=[*others, ast.keyword(arg="expand") as expand],
+                ) if len(pat) > 1 and all(kw.arg != "regex" for kw in others):
+                    node.keywords = [*others, ast.keyword("regex", ast.Constant(True)), expand]
+        return super().from_code(stmt, bound)
 
     @classmethod
     def params_from(

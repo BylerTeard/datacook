@@ -9,7 +9,7 @@ import pytest
 
 from datacook.engine import Session, default_ops, parser, timecol
 from datacook.engine.frames import Column
-from datacook.engine.ops import OpError, columns, sources
+from datacook.engine.ops import OpError, OpRecord, columns, sources
 from datacook.engine.ops.dates import DatetimeParts, RoundTime, Strftime, ToDatetime, TzLocalize
 from datacook.engine.ops.strings import ChangeCase, Extract, FilterText, Replace, Split, Test
 from datacook.engine.ops.timeseries import (
@@ -117,6 +117,38 @@ def test_split_regex_that_only_arrow_knows() -> None:
     params = Split.Params(column="s", pat=r"[^\p{L}\d]+", regex=True)  # Python's re has no \p
     result = Split.apply(params, data)
     assert result.iloc[0].tolist() == ["Müller-Hans 2", "Müller", "Hans", "2"]
+
+
+@pytest.mark.parametrize(
+    ("pat", "parts"),
+    [("||", ["1abc2", "x"]), ("a.c", ["1abc2||x"]), ("bc2|", ["1a", "|x"]), (".", ["1abc2||x"])],
+)
+def test_split_at_text_of_several_characters(pat: str, parts: list[str]) -> None:
+    data = pd.DataFrame({"s": ["1abc2||x"]}).convert_dtypes(dtype_backend="pyarrow")
+    params = Split.Params(column="s", pat=pat)
+    code = Split.to_code(params, ["df"], "df")  # its result: checked before running the op
+    assert ("regex=False" in code) == (len(pat) > 1)
+    assert parser.parse(code, default_ops(), ["df"]).records == [OpRecord("str_split", params)]
+    assert Split.apply(params, data).iloc[0].tolist() == ["1abc2||x", *parts]
+    namespace = {"df": data}
+    exec(code, namespace)
+    assert namespace["df"].iloc[0].tolist() == ["1abc2||x", *parts]
+
+
+def test_split_without_regex_in_code_is_what_pandas_does() -> None:
+    code = 'df = df.assign(**df["s"].str.split("{}", expand=True).add_prefix("s_"))'
+    for pat, regex in ((",", False), ("a.c", True), ("||", True)):
+        record = OpRecord("str_split", Split.Params(column="s", pat=pat, regex=regex))
+        assert parser.parse(code.format(pat), default_ops(), ["df"]).records == [record]
+
+
+@pytest.mark.parametrize("pat", ["||", "x*", "^", "(,|$)"])
+def test_split_refuses_a_pattern_that_matches_no_text(pat: str) -> None:
+    """Arrow would never finish and take all memory."""
+    data = pd.DataFrame({"s": ["1abc2||x"]}).convert_dtypes(dtype_backend="pyarrow")
+    with pytest.raises(OpError, match="matches where there is no text"):
+        Split.apply(Split.Params(column="s", pat=pat, regex=True), data)
+    assert Split.Params(column="s", pat="").pat is None
 
 
 def test_extract_named_group_with_lookahead() -> None:
