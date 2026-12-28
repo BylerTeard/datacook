@@ -135,7 +135,21 @@ class SubsetCallOp(base.CallOp):
         return None if params is None else base.Match(params, (root.id,), output)
 
 
+LONG_INTEGERS = (
+    ".apply(\n"
+    '    lambda s: s.astype("Float64").astype("double[pyarrow]")'
+    ' if str(s.dtype).endswith("int64[pyarrow]") else s\n'
+    ")"
+)
+
+
 class Describe(SubsetCallOp):
+    """`df.describe()`, with 64-bit Arrow integers as floats before it (`LONG_INTEGERS`).
+
+    The statistics are floats, and Arrow refuses to make floats of integers above 2**53 (ids).
+    A call without that (`df.describe()` of a script) is read as this op, too.
+    """
+
     id = "describe"
     title = _("Descriptive statistics")
     description = _(
@@ -155,6 +169,27 @@ class Describe(SubsetCallOp):
         percentiles: list[float] | None = Field(
             None, title=N_("Percentiles"), description=N_("Between 0 and 1; empty: quartiles.")
         )
+
+    @classmethod
+    def select(cls, params: Any, frame: Frame) -> Frame:
+        frame = super().select(params, frame)
+        long = [str(dtype).endswith("int64[pyarrow]") for dtype in frame.dtypes]
+        columns = {i: values.as_floats(frame.iloc[:, i]) for i, found in enumerate(long) if found}
+        return values.set_by_position(frame, columns)
+
+    @classmethod
+    def select_code(cls, params: Any, var: str) -> str:
+        return super().select_code(params, var) + LONG_INTEGERS
+
+    @classmethod
+    def from_code(cls, stmt: ast.stmt, bound: Mapping[str, Any]) -> base.Match | None:
+        assign = base.assignment(stmt)
+        if assign is None:
+            return None
+        convert = ast.unparse(ast.parse(f"x{LONG_INTEGERS}", mode="eval").body)[1:]
+        plain = ast.parse(ast.unparse(assign[1]).replace(convert, "", 1), mode="eval").body
+        name = ast.Name(assign[0], ast.Store())
+        return super().from_code(ast.Assign(targets=[name], value=plain), bound)
 
     @classmethod
     def params_from_call(cls, args: list[Any], kwargs: dict[str, Any]) -> base.Params | None:

@@ -18,15 +18,19 @@ from datacook.engine.formats import FormatRegistry
 from datacook.engine.ops import (
     OpRecord,
     base,
+    code,
     columns,
     combine,
     dates,
     groups,
+    missing,
     reshape,
     rows as row_ops,
     sources,
+    stats,
     strings,
     timeseries,
+    values,
 )
 from datacook.engine.ops.base import OpError
 
@@ -837,3 +841,62 @@ def test_split_code_without_strip_stays_custom_code(session: Session) -> None:
         'df = df.assign(**df["s"].str.split(expand=True).add_prefix("s_"))\n'
     )
     assert parser.parse(code, session.registry).records[1].op_id == "custom_code"
+
+
+# --- integers above 2**53 ------------------------------------------------------------------
+
+LONG = pd.DataFrame({
+    "id": pd.array([1, 2**53 + 1, None], dtype="int64[pyarrow]"),
+    "hash": pd.array([1, 2**64 - 1, None], dtype="uint64[pyarrow]"),
+    "f": pd.array([0.5, None, 2.5], dtype="double[pyarrow]"),
+})
+
+
+@pytest.mark.parametrize(
+    ("record", "values_"),
+    [
+        (missing.FillMissing.record(value=0.5), [1, 2**53, 0.5]),
+        (missing.FillMissing.record(value={"id": 0.5}), [1, 2**53, 0.5]),
+        (
+            missing.FillWithStatistic.record(columns=["id", "hash"], statistic="mean"),
+            [1, 2**53, (2**53 + 1) / 2],
+        ),
+        (values.Clip.record(columns=["id"], lower=1.5), [1.5, 2**53, None]),
+        (values.ReplaceValues.record(to_replace=[1], value=1.5), [1.5, 2**53, None]),
+        (timeseries.Shift.record(columns=["id"], fill_value=0.5), [0.5, 1, 2**53]),
+    ],
+)
+def test_long_integers_become_floats(
+    session: Session, tmp_path: pathlib.Path, record: OpRecord, values_: list[float | None]
+) -> None:
+    result = compute(session, record, load(session, tmp_path, LONG))
+    assert str(result["id"].dtype) == "double[pyarrow]"
+    assert [None if pd.isna(v) else v for v in result["id"]] == values_
+
+
+def test_describe_a_table_with_long_integers(session: Session, tmp_path: pathlib.Path) -> None:
+    table = load(session, tmp_path, LONG)
+    result = compute(session, stats.Describe.record(), table).set_index("statistic")
+    assert {str(dtype) for dtype in result.dtypes} == {"double[pyarrow]"}
+    assert result.loc["max"].tolist() == [2.0**53, 2.0**64, 2.5]
+    code = 'df = df.describe().reset_index(names="statistic")'  # without the conversion
+    assert parser.parse(code, session.registry, inputs=["df"]).records == [stats.Describe.record()]
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        reshape.Unpivot.record(value_vars=["id", "f"]),
+        columns.CalculateColumns.record(expr="y = id * 1.5"),
+        code.CustomCode.record(code='df["y"] = df["id"] * 1.5'),
+    ],
+    ids=lambda record: record.op_id,
+)
+def test_other_steps_name_the_column_with_long_integers(
+    session: Session, tmp_path: pathlib.Path, record: OpRecord
+) -> None:
+    table = load(session, tmp_path, LONG[["id", "f"]])
+    with pytest.raises(OpError, match=r"above 2\*\*53 \('id'\) .* Convert the column to Int64"):
+        session.materialize(session.add(record, [table.id]).id)
+    converted = session.add(columns.ChangeDtypes.record(dtype={"id": "Int64"}), [table.id])
+    session.materialize(session.add(record, [converted.id]).id)

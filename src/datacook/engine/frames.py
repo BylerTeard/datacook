@@ -90,6 +90,28 @@ def ensure_backend(frame: Frame, backend: Backend) -> Frame:
     return frame
 
 
+_NO_EXACT_FLOAT = re.compile(r"not in range: -9007199254740992|exactly representable by a IEEE 754")
+
+
+def long_integer_hint(error: Exception, inputs: Sequence[Frame]) -> str | None:
+    """What to do if Arrow refused to turn integers above 2**53 of `inputs` into floats."""
+    if not isinstance(error, pa.ArrowInvalid) or not _NO_EXACT_FLOAT.search(str(error)):
+        return None
+    names = [
+        repr(name)
+        for frame in inputs
+        for name, column in frame.items()
+        if str(column.dtype).endswith("int64[pyarrow]")
+        and column.notna().any()
+        and max(int(column.max()), -int(column.min())) > 2**53
+    ]
+    where = f" ({', '.join(dict.fromkeys(names))})" if names else ""
+    return (
+        f"whole numbers above 2**53{where} are not exact as 64-bit floats, which Arrow refuses."
+        " Convert the column to Int64 or Float64 first (Change data type)"
+    )
+
+
 def to_arrow_dtypes(frame: Frame) -> Frame:
     """Convert numpy / object columns to pyarrow-backed dtypes (no-op for arrow columns)."""
     if all(isinstance(dt, pd.ArrowDtype) for dt in frame.dtypes):

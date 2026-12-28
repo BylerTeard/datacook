@@ -107,6 +107,14 @@ OLD_FLOATS = """out = df.copy(deep=False)
 for name, column in out.select_dtypes("integer").items():
     out[name] = column.mul(1.0)
 out = out.fillna(0.5)"""
+OLD_FLOATS_BY_POSITION = """out = df.copy(deep=False)
+for i, column in out.set_axis(range(out.shape[1]), axis=1).select_dtypes("integer").items():
+    out.isetitem(i, column.mul(1.0))
+out = out.fillna(0.5)"""
+OLD_FLOATS_OF_COLUMNS = """out = df.copy(deep=False)
+for name, column in out[["a"]].select_dtypes("integer").items():
+    out[name] = column.mul(1.0)
+out = out.fillna({"a": 0.5})"""
 OLD_NAN = """out = df.copy(deep=False)
 for name, column in out.select_dtypes(["inexact", "object"], exclude="str").items():
     out[name] = column.mask(column != column)"""
@@ -114,8 +122,12 @@ for name, column in out.select_dtypes(["inexact", "object"], exclude="str").item
 
 @pytest.mark.parametrize(
     ("code", "record"),
-    [(OLD_FLOATS, missing.FillMissing.record(value=0.5)), (OLD_NAN, missing.NanToMissing.record())],
-    ids=["fill_missing", "nan_to_missing"],
+    [
+        (OLD_FLOATS, missing.FillMissing.record(value=0.5)),
+        (OLD_FLOATS_BY_POSITION, missing.FillMissing.record(value=0.5)),
+        (OLD_FLOATS_OF_COLUMNS, missing.FillMissing.record(value={"a": 0.5})),
+        (OLD_NAN, missing.NanToMissing.record()),
+    ],
 )
 def test_code_of_older_versions_is_still_read(code: str, record: OpRecord) -> None:
     assert parser.parse(code, default_ops(), inputs=["df"]).records == [record]

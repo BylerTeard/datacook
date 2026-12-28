@@ -662,7 +662,7 @@ class Shift(series.SeriesOp):
     def series(cls, params: Params, frame: Frame, column: str) -> pd.Series:
         source = frame[column]
         if cls._needs_fractional_fill(params) and pd.api.types.is_integer_dtype(source.dtype):
-            source = source.mul(1.0)
+            source = values.as_floats(source)
         return cls.call(params, source)
 
     @classmethod
@@ -670,8 +670,8 @@ class Shift(series.SeriesOp):
         source = series.column_code(var, column)
         if cls._needs_fractional_fill(params):
             source = (
-                f"({source}.mul(1.0) if pd.api.types.is_integer_dtype({source}.dtype) "
-                f"else {source})"
+                f"({values.AS_FLOATS.format(column=source)}"
+                f" if pd.api.types.is_integer_dtype({source}.dtype) else {source})"
             )
         return cls.call_code(params, source)
 

@@ -98,18 +98,30 @@ type FloatColumns = list[str] | Literal["all"] | None
 """Integer columns an op turns into floats: these, "all" (every column) or None (none)."""
 
 
+AS_FLOATS = '{column}.astype("Float64").astype({column}.head(0).mul(1.0).dtype)'
+"""An integer column as floats of its backend: `int64[pyarrow]` -> `double[pyarrow]`, `Int64`
+-> `Float64`, `int64` -> `float64`. Not just `column.mul(1.0)`: Arrow refuses integers above
+2**53, `Float64` rounds them like NumPy."""
+
+
+def as_floats(column: pd.Series) -> pd.Series:
+    """What `AS_FLOATS` computes."""
+    return column.astype("Float64").astype(column.head(0).mul(1.0).dtype)
+
+
 def ints_to_floats(frame: Frame, columns: FloatColumns) -> Frame:
     """`frame` with its integer columns (of `columns`) as floats of the same backend.
 
-    `* 1.0` keeps the backend: `int64[pyarrow]` -> `double[pyarrow]`, `Int64` -> `Float64`,
-    `int64` -> `float64`. The code: `ints_to_floats_code()`.
+    See `AS_FLOATS`. The code: `ints_to_floats_code()`.
     """
     if columns is None:
         return frame
     if columns == "all":
-        return set_by_position(frame, numbered(frame).select_dtypes("integer").mul(1.0))
+        integers = numbered(frame).select_dtypes("integer").items()
+        return set_by_position(frame, {i: as_floats(column) for i, column in integers})
     base.check_unique(frame, columns)
-    return base.assign_columns(frame, frame[columns].select_dtypes("integer").mul(1.0))
+    integers = frame[columns].select_dtypes("integer").items()
+    return base.assign_columns(frame, {name: as_floats(column) for name, column in integers})
 
 
 # Every column: by position, two of them may have the same name (joined tables).
@@ -132,13 +144,20 @@ def set_by_position(frame: Frame, results: Mapping[Any, pd.Series] | Frame) -> F
 ALL_FLOATS_LOOP = (
     f"for i, column in {NUMBERED.format(var='{out}')}"
     '.select_dtypes("integer").items():\n'
-    "    {out}.isetitem(i, column.mul(1.0))"
+    "    {out}.isetitem(i, " + AS_FLOATS.format(column="column") + ")"
 )
-ALL_FLOATS_LOOP_BY_NAME = """for name, column in {out}.select_dtypes("integer").items():
-    {out}[name] = column.mul(1.0)"""
-"""What older versions wrote (the same, but wrong with repeated names); still recognised."""
-FLOATS_LOOP = """for name, column in {out}[{columns}].select_dtypes("integer").items():
-    {out}[name] = column.mul(1.0)"""
+FLOATS_LOOP = (
+    'for name, column in {out}[{columns}].select_dtypes("integer").items():\n'
+    "    {out}[name] = " + AS_FLOATS.format(column="column")
+)
+OLD_ALL_FLOATS_LOOPS = (
+    """for name, column in {out}.select_dtypes("integer").items():
+    {out}[name] = column.mul(1.0)""",
+    ALL_FLOATS_LOOP.replace(AS_FLOATS.format(column="column"), "column.mul(1.0)"),
+)
+OLD_FLOATS_LOOP = FLOATS_LOOP.replace(AS_FLOATS.format(column="column"), "column.mul(1.0)")
+"""What older versions wrote (it fails with large integers, by name also with repeated
+names); still recognised."""
 
 
 def ints_to_floats_code(var: str, output: str, columns: FloatColumns, code: str) -> str:
@@ -215,11 +234,13 @@ def match_ints_to_floats_block(
     ):
         return None
     inputs = (var, *found.inputs[1:])
-    stmts = renew_loop(
-        stmts,
-        ALL_FLOATS_LOOP_BY_NAME.format(out=output),
-        ALL_FLOATS_LOOP.format(out=output),
-    )
+    floats = op.float_columns(found.params)
+    if floats == "all":
+        for old in OLD_ALL_FLOATS_LOOPS:
+            stmts = renew_loop(stmts, old.format(out=output), ALL_FLOATS_LOOP.format(out=output))
+    else:
+        names = {"out": output, "columns": base.literal(floats)}
+        stmts = renew_loop(stmts, OLD_FLOATS_LOOP.format(**names), FLOATS_LOOP.format(**names))
     if not base.same_block(stmts, op.to_code(found.params, inputs, found.output)):
         return None
     return base.Match(found.params, inputs, found.output)

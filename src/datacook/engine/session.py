@@ -834,7 +834,8 @@ class Session:
         except OpError:
             raise
         except Exception as e:
-            raise OpError(f"{op.id}: {type(e).__name__}: {e}") from e
+            reason = frames.long_integer_hint(e, args) or f"{type(e).__name__}: {e}"
+            raise OpError(f"{op.id}: {reason}") from e
 
     def _apply_head(self, record: OpRecord, inputs: Sequence[Frame], n: int) -> Frame | None:
         """The op's first `n` rows via `Op.apply_head`; None: compute the full op."""
@@ -845,7 +846,8 @@ class Session:
         except OpError:
             raise
         except Exception as e:
-            raise OpError(f"{op.id}: {type(e).__name__}: {e}") from e
+            reason = frames.long_integer_hint(e, args) or f"{type(e).__name__}: {e}"
+            raise OpError(f"{op.id}: {reason}") from e
 
     def _take_evaluated(self, node: Node) -> Frame | None:
         """The kept preview result if it was computed for exactly this node's inputs."""
