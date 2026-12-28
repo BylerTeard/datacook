@@ -11,7 +11,7 @@ from datacook.engine import Session, default_ops, parser, timecol
 from datacook.engine.frames import Column
 from datacook.engine.ops import OpError, columns, sources
 from datacook.engine.ops.dates import DatetimeParts, RoundTime, Strftime, ToDatetime, TzLocalize
-from datacook.engine.ops.strings import ChangeCase, Extract, FilterText, Test
+from datacook.engine.ops.strings import ChangeCase, Extract, FilterText, Replace, Test
 from datacook.engine.ops.timeseries import (
     DetectGaps,
     Diff,
@@ -86,6 +86,54 @@ def test_results() -> None:
     assert bands["x_upper"].tolist()[:3] == pytest.approx([1.65, 3.0, 4.0])
     parts = DatetimeParts.apply(DatetimeParts.Params(column="t", parts=["hour"]), data)
     assert parts["t_hour"].tolist() == [1, 3, 3, 3, 3, 3]  # local time, across the DST change
+
+
+def test_extract_and_replace_keep_unicode_words() -> None:
+    data = pd.DataFrame({"s": ["Müller Hans", "Ärger 3", None]}).convert_dtypes(
+        dtype_backend="pyarrow"
+    )
+    params = Extract.Params(column="s", pat=r"(?P<first>\w+) (?P<last>\w+)")
+    first = Extract.apply(params, data)["s_first"]
+    assert first.tolist() == ["Müller", "Ärger", pd.NA]
+    assert first.dtype == data["s"].dtype
+    replace = Replace.Params(columns=["s"], pat=r"\w+", repl="X", regex=True)
+    assert Replace.apply(replace, data)["s"].tolist() == ["X X", "X X", pd.NA]
+
+
+def test_extract_named_group_with_lookahead() -> None:
+    data = pd.DataFrame({"s": ["ABC 3"]}).convert_dtypes(dtype_backend="pyarrow")
+    params = Extract.Params(column="s", pat=r"(?P<name>[A-Z]+)(?= )")
+    assert Extract.apply(params, data)["s_name"].tolist() == ["ABC"]
+
+
+@pytest.mark.parametrize("mode", ["contains", "match", "fullmatch"])
+def test_unicode_text_tests_and_filters_agree(mode: str) -> None:
+    data = pd.DataFrame({"s": ["Müller\u00a0٣", "no", None]}).convert_dtypes(
+        dtype_backend="pyarrow"
+    )
+    pat = r"\b\w+\s\d+\b"
+    flags = Test.apply(Test.Params(columns=["s"], mode=mode, pat=pat), data)
+    assert flags["s_match"].tolist() == [True, False, pd.NA]
+    kept = FilterText.apply(FilterText.Params(column="s", mode=mode, pat=pat), data)
+    pd.testing.assert_frame_equal(kept, data.iloc[:1])
+
+
+def test_text_modes_keep_literal_and_ascii_patterns() -> None:
+    data = pd.DataFrame({"s": [r"\w", "Ärger"]}).convert_dtypes(dtype_backend="pyarrow")
+    literal = Replace.Params(columns=["s"], pat=r"\w", repl="X")
+    assert Replace.apply(literal, data)["s"].tolist() == ["X", "Ärger"]
+    starts = FilterText.Params(column="s", mode="startswith", pat=r"\w")
+    assert FilterText.apply(starts, data)["s"].tolist() == [r"\w"]
+    ascii_only = Extract.Params(column="s", pat=r"(?a)(?P<word>\w+)")
+    assert Extract.apply(ascii_only, data)["s_word"].tolist() == ["w", "rger"]
+
+
+@pytest.mark.parametrize("dtype", ["object", "str"])
+def test_prefix_match_preserves_other_backends(dtype: str) -> None:
+    data = pd.DataFrame({"s": pd.Series(["a", 42, None], dtype=dtype)})
+    params = Test.Params(columns=["s"], mode="match", pat=r"\w")
+    result = Test.apply(params, data)
+    pd.testing.assert_series_equal(result["s_match"], data["s"].str.match(r"\w"), check_names=False)
 
 
 def test_resample_keeps_time_as_column() -> None:
@@ -201,6 +249,9 @@ def test_parse_does_not_confuse_ops() -> None:
         'df = df.assign(s=pd.to_datetime(df["s"], exact=False))',
         'df = df.assign(s_match=df["s"].str.contains("x", na=False))',
         'df = df.assign(s=df["s"].str.replace("x", "y", flags=2))',
+        'df = df.assign(s=df["s"].str.replace("x", "y", flags=32))',
+        'df = df.assign(s_match=df["s"].astype("str").str.match("\\\\w+"))',
+        'df = df.assign(**df["s"].str.extract("(\\\\w+)", flags=2).add_prefix("s_"))',
         'df = df.assign(t=df["t"].dt.round("1h", ambiguous="NaT"))',
         'df = df.assign(x_avg=df["x"].rolling(3, closed="both").mean())',
         'df = df.assign(x=df["x"].expanding(method="table").sum())',

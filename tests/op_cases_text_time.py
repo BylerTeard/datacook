@@ -60,11 +60,14 @@ CASES = {
     "str_len": (strings.Length, {"columns": ["s", "g"]}),
     "str_repeat": (strings.Repeat, {"columns": ["g"], "repeats": 3}),
     "str_test": (strings.Test, {"columns": ["s"], "pat": "a", "regex": False, "case": False}),
+    "str_test_regex": (strings.Test, {"columns": ["s"], "pat": r"\w+"}),
+    "str_test_match": (strings.Test, {"columns": ["s"], "pat": r"\w+", "mode": "match"}),
     "str_test_startswith": (
         strings.Test,
         {"columns": ["s"], "mode": "startswith", "pat": "b", "suffix": ""},
     ),
     "filter_text": (strings.FilterText, {"column": "s", "pat": "a"}),
+    "filter_text_match": (strings.FilterText, {"column": "s", "pat": r"\d", "mode": "match"}),
     "filter_text_invert": (
         strings.FilterText,
         {"column": "s", "mode": "fullmatch", "pat": r"\w+-\d+", "invert": True},
@@ -302,7 +305,7 @@ GOLDEN = {
     "str_replace_regex": (
         "df = df.assign(\n"
         '    s=df["s"].str.replace("(\\\\w+)-(\\\\d+)", "\\\\2-\\\\1", regex=True, case'
-        "=False),\n"
+        "=False, flags=32),\n"
         ")"
     ),
     "str_slice": 'df = df.assign(s=df["s"].str.slice(start=1, stop=-1))',
@@ -310,9 +313,25 @@ GOLDEN = {
     "str_len": 'df = df.assign(s_len=df["s"].str.len(), g_len=df["g"].str.len())',
     "str_repeat": 'df = df.assign(g=df["g"].str.repeat(3))',
     "str_test": 'df = df.assign(s_match=df["s"].str.contains("a", case=False, regex=False))',
+    "str_test_regex": 'df = df.assign(s_match=df["s"].str.contains("\\\\w+", flags=32))',
+    "str_test_match": (
+        "df = df.assign(\n"
+        '    s_match=df["s"].astype("string[python]" if isinstance(df["s"].dtype, pd.ArrowDtype) '
+        'else df["s"].dtype).str.match(\n'
+        '        "\\\\w+",\n'
+        "    ),\n"
+        ")"
+    ),
     "str_test_startswith": 'df = df.assign(s=df["s"].str.startswith("b"))',
     "filter_text": 'df = df[df["s"].str.contains("a", na=False)]',
-    "filter_text_invert": 'df = df[~df["s"].str.fullmatch("\\\\w+-\\\\d+", na=False)]',
+    "filter_text_match": (
+        'df = df[df["s"].astype("string[python]" if isinstance(df["s"].dtype, pd.ArrowDtype) '
+        'else df["s"].dtype).str.match(\n'
+        '    "\\\\d",\n'
+        "    na=False,\n"
+        ")]"
+    ),
+    "filter_text_invert": 'df = df[~df["s"].str.fullmatch("\\\\w+-\\\\d+", flags=32, na=False)]',
     "filter_compare_time": 'df = df[df["t"] < pd.Timestamp("2024-03-31 03:01:00+02:00")]',
     "filter_between_day": (
         'df = df[df["naive"].between(\n'
@@ -323,10 +342,10 @@ GOLDEN = {
     ),
     "filter_isin_time": 'df = df[df["naive"].isin([pd.Timestamp("2024-03-31 01:00:10")])]',
     "str_extract": (
-        'df = df.assign(**df["s"].str.extract("(?P<word>[a-zA-Z]+)\\\\W*(\\\\d+)")'
+        'df = df.assign(**df["s"].str.extract("(?P<word>[a-zA-Z]+)\\\\W*(\\\\d+)", flags=32)'
         '.add_prefix("s_"))'
     ),
-    "str_extract_prefix": 'df = df.assign(**df["s"].str.extract("(?P<number>\\\\d+)"))',
+    "str_extract_prefix": 'df = df.assign(**df["s"].str.extract("(?P<number>\\\\d+)", flags=32))',
     "str_split": 'df = df.assign(**df["s"].str.split(",", n=1, expand=True).add_prefix("s_"))',
     "str_split_whitespace": (
         'df = df.assign(**df["s"].str.strip().str.split(expand=True).add_prefix("part_"))'
