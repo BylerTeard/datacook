@@ -1,6 +1,7 @@
 """Whole-tree / path scripts and parsing them back."""
 
 import ast
+lazy import pathlib
 
 import pandas as pd
 import pytest
@@ -9,6 +10,55 @@ from datacook.engine import Session, codegen, parser
 from datacook.engine.node import Node
 from datacook.engine.ops import base, code, columns, combine, missing, rows, sources
 from datacook.i18n import _
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        'read_csv("m.csv")',
+        'read_excel("m.xlsx")',
+        'read_parquet("m.parquet")',
+        'read_feather("m.feather")',
+        'read_json("m.json")',
+        "read_clipboard()",
+    ],
+)
+def test_import_reader_keeps_pandas_default(session: Session, call: str) -> None:
+    [node] = session.import_script(f"import pandas as pd\n\ndf = pd.{call}")
+    assert node.record.op_id == call.partition("(")[0]
+    assert "dtype_backend" not in session.code()
+
+
+def test_import_csv_preserves_missing_values_in_filter(
+    session: Session, tmp_path: pathlib.Path
+) -> None:
+    path = tmp_path / "m.csv"
+    path.write_text("name,status\nann,open\nbob,\ncid,closed\n", encoding="utf-8")
+    script = (
+        f"import pandas as pd\n\ndf = pd.read_csv({str(path)!r})\n\n"
+        'df = df[df["status"] != "closed"]'
+    )
+    nodes = session.import_script(script)
+    assert [n.record.op_id for n in nodes] == ["read_csv", "filter_compare"]
+    result = session.materialize(nodes[-1].id)
+    assert result["name"].tolist() == ["ann", "bob"]
+    assert "dtype_backend" not in session.code()
+    assert sources.ReadCsv.Params(path=str(path)).dtype_backend == "pyarrow"
+
+
+def test_import_convert_dtypes_keeps_pandas_default(
+    session: Session, tmp_path: pathlib.Path
+) -> None:
+    path = tmp_path / "x.csv"
+    path.write_text("a,b\n1,2\n3,\n", encoding="utf-8")
+    script = f"import pandas as pd\n\ndf = pd.read_csv({str(path)!r})\n\ndf = df.convert_dtypes()"
+    nodes = session.import_script(script)
+    assert [n.record.op_id for n in nodes] == ["read_csv", "convert_dtypes"]
+    pd.testing.assert_frame_equal(
+        session.materialize(nodes[-1].id), pd.read_csv(path).convert_dtypes()
+    )
+    assert "dtype_backend" not in session.code()
+    assert columns.ConvertDtypes.Params().dtype_backend == "pyarrow"
 
 
 @pytest.fixture

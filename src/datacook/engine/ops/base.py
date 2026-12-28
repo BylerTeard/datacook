@@ -655,6 +655,33 @@ class CallOp(Op):
         return None if params is None else Match(params, tuple(inputs), output)
 
 
+PANDAS_BACKEND_CHOICES: list[pydantic.JsonValue] = [
+    [None, N_("Default")],
+    ["pyarrow", N_("PyArrow (recommended)")],
+    ["numpy_nullable", N_("NumPy (nullable)")],
+]
+
+
+class DtypeBackendCall(CallOp):
+    """Keep pandas' omitted backend distinct from the app's default of PyArrow."""
+
+    always = ("dtype_backend",)
+
+    @classmethod
+    def params_from_call(cls, args: list[Any], kwargs: dict[str, Any]) -> Params | None:
+        if "dtype_backend" in kwargs and kwargs["dtype_backend"] is None:
+            return None  # Passing None explicitly is invalid in pandas.
+        kwargs.setdefault("dtype_backend", None)
+        return super().params_from_call(args, kwargs)
+
+    @classmethod
+    def call_args(cls, params: Params) -> tuple[list[Any], dict[str, Any]]:
+        args, kwargs = super().call_args(params)
+        if kwargs["dtype_backend"] is None:
+            del kwargs["dtype_backend"]
+        return args, kwargs
+
+
 def assign_target(value: ast.expr, bound: Mapping[str, Any]) -> tuple[str, ast.keyword] | None:
     """`(frame, keyword)` of `frame.assign(<one keyword>)` on a bound frame variable."""
     if not (
