@@ -1,5 +1,6 @@
 """Comprehensive tests for bounded file probing (`datacook.engine.probe`)."""
 
+import ast
 import bz2
 from compression import zstd
 import gzip
@@ -12,7 +13,8 @@ import zipfile
 import pandas as pd
 import pytest
 
-from datacook.engine.ops import sources
+from datacook.engine.ops import OpError, default_ops, sources
+from datacook.engine.parser import parse
 from datacook.engine.probe import (
     detect_csv,
     detect_encoding,
@@ -499,6 +501,82 @@ def test_detect_excel_header_with_blank_cells(
     assert (detected.skiprows, detected.header) == (skiprows, 0)
     df = pd.read_excel(path, skiprows=detected.skiprows)
     assert (df.columns[0], len(df)) == ("id", 3)
+
+
+def _book(path: pathlib.Path, *rows: list[object]) -> str:
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    for row in rows:
+        ws.append(row)
+    wb.save(path)
+    return str(path)
+
+
+@pytest.mark.parametrize("header", [["id", "ok", "n", "t"], None])
+def test_excel_columns_with_a_number_first_and_text_later(
+    tmp_path: pathlib.Path, header: list[object] | None
+) -> None:
+    rows: list[list[object]] = [
+        [7, True, 1, "x"],
+        ["n/a?", "maybe", "NA", 5],
+        [None, None, "3", 6],
+        ["007", False, 4, 7],
+    ]
+    path = _book(tmp_path / "book.xlsx", *([header] if header else []), *rows)
+    names = [str(name) for name in header or range(4)]
+    params = detected_params(detect_excel(path)) | {"header": 0 if header else None}
+    if header is None:  # `x` in the first row: the detection takes it for the header
+        assert params["dtype"] is None
+        params["dtype"] = {"0": "str", "1": "string"}
+    else:
+        assert params["dtype"] == {"id": "string", "ok": "string"}
+    record = sources.ReadExcel.record(path=path, **params)
+    code = sources.ReadExcel.to_code(record.params, (), "df")
+    assert [step.record for step in parse(code, default_ops()).steps] == [record]
+    df = sources.ReadExcel.apply(record.params)
+    namespace = {"pd": pd}
+    exec(code, namespace)
+    pd.testing.assert_frame_equal(namespace["df"], df)
+    assert [str(dtype) for dtype in df.dtypes] == [
+        "string[pyarrow]", "string[pyarrow]", "int64[pyarrow]", "string[pyarrow]"
+    ]  # fmt: skip
+    assert list(df.columns) == names
+    assert df[names[0]].dropna().tolist() == ["7", "n/a?", "007"]
+
+
+def test_excel_error_names_the_columns_with_numbers_and_text(tmp_path: pathlib.Path) -> None:
+    path = _book(tmp_path / "book.xlsx", ["id", "n"], [7, 1], ["n/a?", 2])
+    with pytest.raises(OpError, match=r'Column types: \{"id": "string"\}'):
+        sources.ReadExcel.apply(sources.ReadExcel.Params(path=path))
+
+
+def test_excel_columns_with_a_number_as_header(tmp_path: pathlib.Path) -> None:
+    """No type can be given for them, so the error must not ask for one."""
+    path = _book(tmp_path / "book.xlsx", [2023, "n"], [7, 1], ["n/a?", 2])
+    with pytest.raises(OpError, match=r"text: 2023\. .* set the column names"):
+        sources.ReadExcel.apply(sources.ReadExcel.Params(path=path))
+    params = sources.ReadExcel.Params(path=path, names=["2023", "n"], dtype={"2023": "string"})
+    assert sources.ReadExcel.apply(params)["2023"].tolist() == ["7", "n/a?"]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        'converters={"id": str}',  # without PyArrow: another type than `dtype` gives
+        'dtype_backend="pyarrow", converters={"id": int}',
+        'dtype_backend="pyarrow", converters={0: str}',
+        'dtype_backend="pyarrow", converters={"id": str}, dtype="string"',
+        'dtype_backend="pyarrow", converters={"id": str}, dtype={"id": "Int64"}',
+        'dtype_backend="pyarrow", header=None, converters={0: str}, dtype={"0": "Int64"}',
+        'dtype_backend="pyarrow", header=None, converters={"0": str}',  # pandas ignores it
+    ],
+)
+def test_other_excel_converters_are_not_the_op(options: str) -> None:
+    statement = ast.parse(f'df = pd.read_excel("a.xlsx", {options})').body[0]
+    assert sources.ReadExcel.from_code(statement, {}) is None
 
 
 # --- Parquet, Feather, SQLite probing ----------------------------------------------------

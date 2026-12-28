@@ -17,7 +17,7 @@ import itertools
 import math
 import pathlib
 import re
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 lazy import bz2
 lazy from compression import zstd
 lazy import csv
@@ -34,6 +34,10 @@ lazy import pandas as pd
 lazy import pyarrow as pa
 lazy from pyarrow import ipc
 lazy import pyarrow.parquet as pq
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 
 SAMPLE_BYTES = 65_536
@@ -138,6 +142,8 @@ class ExcelDetection:
     header: int | None = 0
     skiprows: int | None = None
     engine: Literal["openpyxl", "calamine", "xlrd", "pyxlsb", "odf"] | None = None
+    text_columns: tuple[str, ...] = ()
+    """Columns with a number first and text further down (`number_then_text`): as text."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1342,6 +1348,41 @@ def _analyze_sheet_rows(rows: list[list[Any]]) -> tuple[int | None, int | None]:
     return skiprows, 0
 
 
+def number_then_text(values: Iterable[Any]) -> bool:
+    """Whether a column starts with a whole number or bool and has text or dates further down.
+
+    pandas cannot turn such a column into an Arrow one (with the text first it can).
+    """
+    first, *others = itertools.chain(values, [None, None])
+    whole = isinstance(first, int) or (isinstance(first, float) and first.is_integer())
+    return whole and any(
+        not isinstance(v, (int, float))
+        and not _cell_is_empty(v)
+        and not (isinstance(v, str) and (v in _NA_MARKERS or _NUMERIC_RE.match(v.strip())))
+        for v in others
+    )
+
+
+def _sheet_text_columns(
+    rows: list[list[Any]], skiprows: int | None, header: int | None
+) -> tuple[str, ...]:
+    """The columns of the sampled rows to read as text (`number_then_text`), by their names."""
+    table = [row for row in rows[skiprows or 0 :] if any(not _cell_is_empty(v) for v in row)]
+    if not table:
+        return ()
+    names: list[Any] = [str(i) for i in range(len(table[0]))]
+    if header is not None:
+        names, *table = table
+    return tuple(
+        name
+        for i, name in enumerate(names)
+        if isinstance(name, str)
+        and name.strip()
+        and names.count(name) == 1
+        and number_then_text(row[i] if i < len(row) else None for row in table)
+    )
+
+
 def detect_excel(  # noqa: PLR0911
     path: str | pathlib.Path, sheet_name: str | int = 0
 ) -> ExcelDetection:
@@ -1388,6 +1429,7 @@ def detect_excel(  # noqa: PLR0911
                 header=header,
                 skiprows=skiprows,
                 engine=engine,
+                text_columns=_sheet_text_columns(rows, skiprows, header),
             )
         except Exception:  # noqa: BLE001
             pass
@@ -1413,6 +1455,7 @@ def detect_excel(  # noqa: PLR0911
             header=header,
             skiprows=skiprows,
             engine=engine,
+            text_columns=_sheet_text_columns(rows, skiprows, header),
         )
     except Exception:  # noqa: BLE001
         return ExcelDetection(sheet_name=sheet_name, engine=engine)
@@ -1557,6 +1600,7 @@ def detected_params(detection: object) -> dict[str, Any]:
                 "header": detection.header,
                 "skiprows": detection.skiprows,
                 "engine": detection.engine,
+                "dtype": dict.fromkeys(detection.text_columns, "string") or None,
             }
         case TabularFileDetection():
             return {
