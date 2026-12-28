@@ -98,6 +98,8 @@ class AppController(QtCore.QObject):
         self.nodes.slot.release = self.release_frames
         self.preview.slot.release = self.release_frames
         self.state.settings_changed.connect(self._on_settings_changed)
+        self._saved_settings = settings
+        """The settings when the file was last read or written by this window."""
         self._settings_unsaved = False
         self._closed = False
 
@@ -159,15 +161,20 @@ class AppController(QtCore.QObject):
         self.message_posted.emit(Message(str(text), level, node_id))
 
     def save_settings(self) -> bool:
-        """Write the settings file; if that fails, say so once and keep them for this session."""
+        """Write what changed to the settings file (other windows write to it, too).
+
+        If that fails, say so once and keep the settings for this session.
+        """
+        settings = self.state.settings
         try:
-            self.state.settings.save()
+            settings.save(base=self._saved_settings)
         except OSError as e:
             if not self._settings_unsaved:
                 self._settings_unsaved = True
                 msg = _("The settings cannot be saved and are lost at the next start: {error}")
                 self.notify(str(msg).format(error=e), "error")
             return False
+        self._saved_settings = settings
         self._settings_unsaved = False
         return True
 

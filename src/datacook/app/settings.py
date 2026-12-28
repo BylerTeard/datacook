@@ -4,7 +4,9 @@ import contextlib
 import json
 import logging
 import os
-from typing import TYPE_CHECKING, Any
+import sys
+import time
+from typing import TYPE_CHECKING, Any, BinaryIO
 
 import platformdirs
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -14,10 +16,26 @@ from datacook.engine import files
 
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
     import pathlib
 
 
 logger = logging.getLogger(__name__)
+
+MAX_RECENT = 10
+"""Recent files kept."""
+MAX_RECENT_OPS = 8
+"""Op ids kept in `AppSettings.recent_ops`."""
+MAX_TRUSTED = 500
+"""Fingerprints kept in `AppSettings.trusted_code` (the oldest are dropped)."""
+_LIST_LIMITS = {
+    "recent_files": MAX_RECENT,
+    "recent_data_files": MAX_RECENT,
+    "recent_ops": MAX_RECENT_OPS,
+    "trusted_code": MAX_TRUSTED,
+}
+"""Lists with the newest entry first, which windows add to."""
+_LOCK_TIMEOUT = 1.0
 
 
 def default_path() -> pathlib.Path:
@@ -141,10 +159,86 @@ class AppSettings(BaseModel):
         logger.warning("ignoring invalid settings file %s: %s", path, first_error)
         return cls()
 
-    def save(self, path: pathlib.Path | None = None) -> None:
+    def save(self, path: pathlib.Path | None = None, *, base: AppSettings | None = None) -> None:
+        """Write the settings file.
+
+        With `base` (the settings when this window last read or wrote the file) only what
+        differs from it: another open window may have written the rest.
+        """
         path = path or default_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        files.write_text(path, self.model_dump_json(indent=2))
+        if base is None:
+            files.write_text(path, self.model_dump_json(indent=2))
+            return
+        with _locked(path):
+            files.write_text(path, self._added_to_file(path, base).model_dump_json(indent=2))
+
+    def _added_to_file(self, path: pathlib.Path, base: AppSettings) -> AppSettings:
+        """The settings in the file with the changes since `base`."""
+        try:
+            saved = AppSettings.model_validate_json(path.read_bytes())
+        except OSError, ValueError:  # none yet, or damaged
+            return self
+        changes: dict[str, Any] = {}
+        for name in type(self).model_fields:
+            old, new, there = (getattr(s, name) for s in (base, self, saved))
+            if new in (old, there):
+                continue
+            if name in _LIST_LIMITS:
+                new = _merged_list(old, new, there, _LIST_LIMITS[name])
+            elif isinstance(new, dict):
+                kept = {k: v for k, v in there.items() if k in new or k not in old}
+                new = kept | {k: v for k, v in new.items() if k not in old or old[k] != v}
+            changes[name] = new
+        return saved.model_copy(update=changes)
+
+
+def _merged_list(
+    old: tuple[str, ...], new: tuple[str, ...], there: tuple[str, ...], limit: int
+) -> tuple[str, ...]:
+    """`there` with what turned `old` into `new`: entries put in front and removed ones."""
+    n = 0
+    while n < len(new):
+        rest = [entry for entry in old if entry not in new[:n]]
+        if [entry for entry in rest if entry in new[n:]] == list(new[n:]):
+            break
+        n += 1
+    removed = set(old) - set(new)
+    if len(new) >= limit:  # the last ones only made room for those in front
+        removed -= set(old[len(old) - n :])
+    merged = dict.fromkeys([*new[:n], *(entry for entry in there if entry not in removed)])
+    return tuple(merged)[:limit]
+
+
+@contextlib.contextmanager
+def _locked(path: pathlib.Path) -> Generator[None]:
+    """Hold the lock of the settings file; without one if another process keeps it too long."""
+    try:
+        file = path.with_name(f"{path.name}.lock").open("ab")
+    except OSError:  # no new files in this folder, but maybe `path` can be written
+        yield
+        return
+    with file:  # closing it lets go of the lock, and so does the end of the process
+        end = time.monotonic() + _LOCK_TIMEOUT
+        while not _try_lock(file) and time.monotonic() < end:
+            time.sleep(0.01)
+        yield
+
+
+def _try_lock(file: BinaryIO) -> bool:
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            file.seek(0)
+            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
 
 
 def _backup(path: pathlib.Path, raw: bytes) -> None:

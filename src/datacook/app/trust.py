@@ -7,6 +7,7 @@ without blocked steps, a recipe made from the session).
 
 from typing import TYPE_CHECKING
 
+from datacook.app.settings import MAX_TRUSTED
 from datacook.engine import trust
 
 
@@ -15,10 +16,6 @@ if TYPE_CHECKING:
 
     from datacook.app.settings import AppSettings
     from datacook.engine.trust import CodeStep
-
-
-MAX_TRUSTED = 500
-"""Fingerprints kept (the oldest are dropped)."""
 
 
 def is_trusted(settings: AppSettings, steps: Sequence[CodeStep]) -> bool:

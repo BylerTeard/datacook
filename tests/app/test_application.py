@@ -28,7 +28,7 @@ from datacook.app import application
 from datacook.app.settings import AppSettings
 
 application.AppSettings.load = classmethod(lambda cls, path=None: AppSettings())
-AppSettings.save = lambda self, path=None: None
+AppSettings.save = lambda self, path=None, *, base=None: None
 qapp = QtWidgets.QApplication([])
 seen = {}
 

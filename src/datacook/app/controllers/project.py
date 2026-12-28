@@ -45,6 +45,7 @@ from prettyqt.qt import QtCore, QtGui, QtWidgets
 
 from datacook import i18n
 from datacook.app import trust as app_trust
+from datacook.app.settings import MAX_RECENT
 from datacook.i18n import _
 lazy from datacook.app.docks.nodetree import node_label
 lazy from datacook.app.widgets.codetrust import ask_code_trust
@@ -70,7 +71,6 @@ if TYPE_CHECKING:
 
 
 PROJECT_SUFFIX = ".datacook"
-MAX_RECENT = 10
 EXPORT_WRITERS = ("csv", "json", "parquet", "feather", "excel")
 EXPORT_SLOT = "export"
 NOTEBOOK_WRITERS = ("marimo", "ipynb")
