@@ -354,6 +354,11 @@ class _ExpandOp(base.Op):
         return False
 
     @classmethod
+    def python_strings(cls, params: Any) -> bool:
+        """Whether an Arrow column needs Python strings just for this call."""
+        return False
+
+    @classmethod
     def prefix(cls, params: Any) -> str:
         return f"{params.column}_" if params.prefix is None else params.prefix
 
@@ -362,9 +367,19 @@ class _ExpandOp(base.Op):
         frame = inputs[0]
         args, kwargs = cls.call(params)
         column = frame[params.column]
+        dtype = column.dtype
+        use_python = (
+            cls.python_strings(params)
+            and isinstance(dtype, pd.ArrowDtype)
+            and pd.api.types.is_string_dtype(dtype)
+        )
+        if use_python:
+            column = column.astype("string[python]")
         if cls.strips(params):
             column = column.str.strip()
         parts = getattr(column.str, cls.method)(*args, **kwargs)
+        if use_python:
+            parts = parts.astype(dtype)
         if prefix := cls.prefix(params):
             parts = parts.add_prefix(prefix)
         return base.assign_columns(frame, parts)
@@ -378,9 +393,20 @@ class _ExpandOp(base.Op):
     def to_code(cls, params: Any, inputs: Sequence[str], output: str) -> str:
         var = inputs[0]
         args, kwargs = cls.call(params)
+        column = series.column_code(var, params.column)
+        source = column
+        use_python = cls.python_strings(params)
+        if use_python:
+            dtype = f"{column}.dtype"
+            source += (
+                f'.astype("string[python]" if isinstance({dtype}, pd.ArrowDtype) '
+                f"and pd.api.types.is_string_dtype({dtype}) else {dtype})"
+            )
         strip = ".str.strip()" if cls.strips(params) else ""
-        func = f"{series.column_code(var, params.column)}{strip}.str.{cls.method}"
+        func = f"{source}{strip}.str.{cls.method}"
         parts = base.format_call(func, list(map(base.literal, args)), kwargs)
+        if use_python:
+            parts += f".astype({dtype} if isinstance({dtype}, pd.ArrowDtype) else {{}})"
         if prefix := cls.prefix(params):
             parts += f".add_prefix({base.literal(prefix)})"
         names = cls.names(params)
@@ -407,7 +433,10 @@ class _ExpandOp(base.Op):
         if inner is None:
             return None
         column = series.chain_column(*inner, var)
+        # The regenerated code must match the casts around a Python regex split.
         parts = inner[1]
+        if len(parts) in (5, 6) and parts[1].name == parts[4].name == "astype":
+            parts = [parts[0], *parts[2:4], *parts[5:]]
         if parts[2:4] == [series.Link("call", "strip"), series.Link("attr", "str")]:
             parts = [*parts[:2], *parts[4:]]  # `strips()`; checked with the regenerated code
         if column is None or len(parts) not in (3, 4) or parts[1] != series.Link("attr", "str"):
@@ -511,6 +540,11 @@ class Split(_ExpandOp):
             min_length=1,
             description=N_("Default: the column name and '_'."),
         )
+
+    @classmethod
+    def python_strings(cls, params: Params) -> bool:
+        # str.split has no flags argument to bypass Arrow's ASCII character classes.
+        return params.regex and params.pat is not None and _needs_python_regex(params.pat)
 
     @classmethod
     def strips(cls, params: Params) -> bool:

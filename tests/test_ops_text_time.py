@@ -11,7 +11,7 @@ from datacook.engine import Session, default_ops, parser, timecol
 from datacook.engine.frames import Column
 from datacook.engine.ops import OpError, columns, sources
 from datacook.engine.ops.dates import DatetimeParts, RoundTime, Strftime, ToDatetime, TzLocalize
-from datacook.engine.ops.strings import ChangeCase, Extract, FilterText, Replace, Test
+from datacook.engine.ops.strings import ChangeCase, Extract, FilterText, Replace, Split, Test
 from datacook.engine.ops.timeseries import (
     DetectGaps,
     Diff,
@@ -98,6 +98,18 @@ def test_extract_and_replace_keep_unicode_words() -> None:
     assert first.dtype == data["s"].dtype
     replace = Replace.Params(columns=["s"], pat=r"\w+", repl="X", regex=True)
     assert Replace.apply(replace, data)["s"].tolist() == ["X X", "X X", pd.NA]
+
+
+def test_split_regex_keeps_unicode_words() -> None:
+    data = pd.DataFrame({"s": ["Müller Hans", "straße", None]}).convert_dtypes(
+        dtype_backend="pyarrow"
+    )
+    params = Split.Params(column="s", pat=r"\W+", regex=True)
+    result = Split.apply(params, data)
+    assert list(result) == ["s", "s_0", "s_1"]
+    assert result["s_0"].tolist() == ["Müller", "straße", pd.NA]
+    assert result["s_1"].tolist() == ["Hans", pd.NA, pd.NA]
+    assert result["s_0"].dtype == result["s_1"].dtype == data["s"].dtype
 
 
 def test_extract_named_group_with_lookahead() -> None:
@@ -258,6 +270,7 @@ def test_parse_does_not_confuse_ops() -> None:
         'df = df[df["s"].str.contains("x", na=False, flags=2)]',
         'df = df.join(df["s"].str.extract("(x)", flags=2).add_prefix("s_"))',
         'df = df.join(df["s"].str.split(",").add_prefix("s_"))',
+        'df = df.assign(**df["s"].str.split("\\\\W+", regex=True, expand=True).add_prefix("s_"))',
         (
             'df = df.resample("1min", on="t", origin="start")'
             '.agg(x_mean=("x", "mean")).reset_index()'
