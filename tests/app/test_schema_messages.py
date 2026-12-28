@@ -16,6 +16,7 @@ import pytest
 from datacook import i18n
 from datacook.app import application
 from datacook.app.docks import messages, schema
+from datacook.app.docks.dataview import DataView
 from datacook.app.mainwindow import MainWindow
 from datacook.engine import OpError
 from datacook.engine.ops import rows, sources
@@ -101,6 +102,39 @@ def test_schema_follows_selection(qtbot, app, fake, schema_widget) -> None:
     assert schema_widget.table.model().rowCount() == 0
     assert schema_widget.profile.value_labels["Rows"].text() == ""
     check_invariant(app)
+
+
+@pytest.mark.parametrize("source", ["data", "schema"])
+def test_integer_column_selection_between_docks(qtbot, app, fake, schema_widget, source) -> None:
+    view = DataView(app)
+    qtbot.addWidget(view)
+    app.state.current = _root(app, fake, pd.DataFrame({0: [1, 2], 1: [3, 4]}))
+
+    if source == "data":
+        table = view.viewer.table_data
+        table.setCurrentIndex(table.model().index(0, 1))
+    else:
+        schema_widget.table.selectRow(1)
+
+    assert app.state.column == "1"
+    assert schema_widget.table.currentIndex().row() == 1
+    assert view.page.column_position(app.state.column) == 1
+    _wait_drained(qtbot, app, lambda: schema_widget.profile.value_labels["Min"].text() == "3")
+
+
+def test_schema_prefers_exact_column_names(app, fake, schema_widget) -> None:
+    frame = pd.DataFrame([[1, 2]], columns=[1, "1"])
+    app.state.current = _root(app, fake, frame)
+    app.state.column = "1"
+    assert schema_widget.table.currentIndex().row() == 1
+    schema_widget.table.selectRow(0)
+    assert schema_widget.table.currentIndex().row() == 0
+
+
+@pytest.mark.parametrize("labels", [[1, 1], [1, True]])
+def test_schema_does_not_guess_duplicate_labels(app, fake, schema_widget, labels) -> None:
+    app.state.current = _root(app, fake, pd.DataFrame([[1, 2]], columns=labels))
+    assert schema_widget._position("1") is None
 
 
 def test_profile_hint_without_selected_column(qtbot, app, fake, schema_widget) -> None:

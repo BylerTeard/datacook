@@ -274,7 +274,16 @@ class SchemaWidget(QtWidgets.QWidget):
         for pos, info in enumerate(source.columns):
             if info.name == column:
                 return pos
-        return None
+        # The data view sends text even for numeric labels. Only use it if both
+        # the text (1 and "1") and the original label (1 and True) are unambiguous.
+        if not isinstance(column, str):
+            return None
+        names = [info.name for info in source.columns]
+        matches = [i for i, name in enumerate(names) if name is not None and str(name) == column]
+        if len(matches) != 1:
+            return None
+        pos = matches[0]
+        return pos if names.count(names[pos]) == 1 else None
 
     def _select_row(self, position: int | None) -> None:
         selection = self.table.selectionModel()
@@ -301,7 +310,10 @@ class SchemaWidget(QtWidgets.QWidget):
     def _on_row_changed(self, current: QtCore.QModelIndex, _previous: object) -> None:
         if self._selecting or not current.isValid():
             return
-        self.app.state.column = self.model.column(current.row()).name
+        name = self.model.column(current.row()).name
+        if not isinstance(name, str) and self._position(str(name)) == current.row():
+            name = str(name)
+        self.app.state.column = name
 
     def column_menu(self, column: str) -> QtWidgets.QMenu | None:
         """Context menu of a column row: "Transform '<column>'" (None: preview, no actions)."""
