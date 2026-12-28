@@ -706,7 +706,10 @@ def test_calls_that_no_step_uses_stay_steps(session: Session) -> None:
     assert len(records) == 3
 
 
-@pytest.mark.parametrize("text", ["k = 1", "import re", "def f():\n    return 1", "print(1)"])
+@pytest.mark.parametrize(
+    "text",
+    ["k = 1", "import re", "def f():\n    return 1", "print(1)", "d = df\nk = 1\ndf = d"],
+)
 def test_custom_code_without_a_table_comes_back(session: Session, text: str) -> None:
     source = session.add(sources.InlineData.record(data={"a": [1, 2]}))
     session.add(code.CustomCode.record(code=text), [source.id])
@@ -788,3 +791,40 @@ def test_changed_constants_are_not_written_out(session: Session) -> None:
     text = "cols = []\n\nother = cols\nother.append('b')\n\ncols.append('a')\n\ndf = df[other]"
     nodes = session.import_script(READ + text)
     assert list(session.materialize(nodes[-1].id).columns) == ["b", "a"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "raw = df\n\ndf['a'] = df['a'] * 2\n\nresult = pd.concat([df, raw], ignore_index=True)",
+        "raw = df\ndf['a'] = df['a'] * 2\n\nresult = raw.head(2)",
+        "raw = df\n\ndf.drop(columns=['a'], inplace=True)\n\nresult = raw.head(2)",
+        "raw = df\n\nraw['a'] = 5\n\nresult = df.head(2)",
+        # changed, then replaced
+        "raw = df\n\ndf['a'] = 5\ndf = df[df['b'] * 2 > 8]\n\nresult = raw.head(3)",
+        "raw = df\ndf['a'] = 5\ndf = df.head(1)\ndf['a'] = 6\n\nresult = raw.head(3)",
+        # next to definitions
+        "import math\nraw = df\nk = 2\n\ndf['a'] = df['a'] * k\n\nresult = raw.head(2)",
+        # a block with two tables
+        "import math\nraw = df.copy()\ndf['a'] = math.pi\n\nresult = raw.head(2)",
+        "raw = df\nraw['a'] = 7\nother = df.copy()\n\nresult = df.head(2)",
+        # another table
+        "raw = df.copy()\n\ndf['a'] = 5\n\nresult = raw.head(2)",
+        "raw = df\n\ndf = df.head(1)\n\ndf['a'] = 5\n\nresult = raw.head(3)",
+        "raw = df\n\ndf = df.assign(a=5)\ndf['b'] = 6\n\nresult = raw.head(3)",
+        "raw = df\n\nraw = df.head(1)\n\ndf['a'] = 5\n\nresult = raw.head(3)",
+    ],
+)
+def test_import_knows_two_names_of_one_table(session: Session, text: str) -> None:
+    """A change in place did not reach the other name."""
+    ns: dict = {}
+    exec(READ + text, ns)
+    nodes = session.import_script(READ + text)
+    assert session.materialize(nodes[-1].id).to_dict("list") == ns["result"].to_dict("list")
+
+
+def test_import_refuses_what_it_cannot_follow_for_two_names(session: Session) -> None:
+    text = "raw = df\n\nfor i in [1]:\n    df['a'] = i\n    df = df.head(2)\n\nresult = raw.head(1)"
+    with pytest.raises(parser.ParseError, match="line 7: 'raw' is the same table as 'df'"):
+        parser.parse(READ + text, session.registry)
+    parser.parse(READ + text.removesuffix("raw.head(1)") + "df.head(1)", session.registry)

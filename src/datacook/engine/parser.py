@@ -7,9 +7,10 @@ statements are all recognised becomes one step per statement; any other block be
 line of a block is the step's label). Its table is the one variable of an earlier step the
 block reads, its result that variable if the block changes it, else the last variable it
 assigns (`_flow`); with both (`df["b"] = 1` + `new = df[...]`) it becomes two steps. Plain
-aliases (`a = b`, `a = b.copy(deep=False)`) only rebind names. Custom code on a branch
-variable (or with blank lines, only comments, or a result that is not seen to be in `df`) is
-generated as `def custom_step(df): ...` + `out = custom_step(var.copy(deep=False))` and
+aliases (`a = b`, `a = b.copy(deep=False)`) only rebind names; after `a = b` both are the same
+table, so a custom step that changes one of them in place is the step of both. Custom code on
+a branch variable (or with blank lines, only comments, or a result that is not seen to be in
+`df`) is generated as `def custom_step(df): ...` + `out = custom_step(var.copy(deep=False))` and
 parsed back. The plot blocks of an exported script are skipped (`# Plot: ...` blocks and the
 final `plt.show()`; the plots themselves are not read back).
 
@@ -39,7 +40,7 @@ from datacook.engine.ops.code import FUNCTION, VAR, CustomCode, dedent_body
 
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Collection, Iterable, Sequence
 
     from datacook.engine.ops import Op
     from datacook.engine.registry import Registry
@@ -227,7 +228,9 @@ def _flow(block: Sequence[ast.stmt], bound: Collection[str]) -> _Flow:
     flow = _Flow()
     same: dict[str, str] = {}
     for stmt in block:
-        loads, bindings = _stmt_loads(stmt), _stmt_bindings(stmt)
+        bindings = _stmt_bindings(stmt)
+        names = names_of([stmt])  # without those it binds first (`for x in ...: print(x)`)
+        loads = [name for name in _stmt_loads(stmt) if name in names.now | names.later]
         for name in loads:
             if name in bound and name not in flow.names and name not in flow.reads:
                 flow.reads.append(name)
@@ -279,10 +282,45 @@ def _second_result(block: Sequence[ast.stmt], bound: Collection[str]) -> int | N
     return None
 
 
+class _Objects:
+    """Which names of a script stand for the same object (`raw = df`)."""
+
+    def __init__(self, names: Iterable[str]) -> None:
+        self.of = {name: i for i, name in enumerate(names)}
+        self._next = len(self.of)
+
+    def copy(self) -> _Objects:
+        result = _Objects(())
+        result.of, result._next = dict(self.of), self._next
+        return result
+
+    def new(self, *names: str) -> None:
+        """`names` stand for a new object now."""
+        self.of.update(dict.fromkeys(names, self._next))
+        self._next += 1
+
+    def same(self, name: str) -> set[str]:
+        """All names of the object behind `name`, that one included."""
+        return {n for n, number in self.of.items() if number == self.of[name]}
+
+    def run(self, stmt: ast.stmt) -> None:
+        """Follow the names that `stmt` binds."""
+        match stmt:
+            case ast.Assign(targets=targets, value=ast.Name(id=other)) if other in self.of:
+                number = self.of[other]
+                self.of.update({t.id: number for t in targets if isinstance(t, ast.Name)})
+            case ast.Assign(targets=targets) if all(isinstance(t, ast.Name) for t in targets):
+                self.new(*(t.id for t in targets if isinstance(t, ast.Name)))
+            case _:
+                for name in _stmt_bindings(stmt):
+                    self.new(name)
+
+
 def _read_later(name: str, stmts: Sequence[ast.stmt]) -> bool:
     """Whether `stmts` use the present value of `name`."""
     for stmt in stmts:
-        if name in _stmt_loads(stmt):
+        names = names_of([stmt])
+        if name in names.now | names.later:
             return True
         if name in _stmt_bindings(stmt):
             return False
@@ -334,11 +372,15 @@ def _origin(known: Definitions, stmt: ast.stmt) -> int:
 
 
 def _defines_only(block: Sequence[ast.stmt], tables: Collection[str]) -> bool:
+    """Whether the statements only give names: definitions and other names of tables."""
+    tables = dict.fromkeys(tables, 0)
     known = Definitions(CustomCode.imports)
     for stmt in block:
-        if not known.defines(stmt, tables):
+        if (alias := _alias(stmt, tables)) is not None:
+            tables[alias[0]] = 0
+        elif not known.defines(stmt, tables):
             return False
-        known.add(stmt, "", of_table=False)
+        known.add(stmt, "", of_table=alias is not None)
     return True
 
 
@@ -449,6 +491,7 @@ def _parse(
     ops = list(registry)
     result = ParsedScript()
     bound: dict[str, int] = {name: -1 - i for i, name in enumerate(inputs)}
+    objects = _Objects(inputs)
     known = Definitions(CustomCode.imports)
     pending: list[ast.stmt] = []
     """Statements before the first table that only do something."""
@@ -513,6 +556,10 @@ def _parse(
         msg = f"statement not understood, and there is no {VAR!r} to run it on as custom code"
         return ParseError(msg, lineno)
 
+    def rename(stmt: ast.stmt, name: str, table: str) -> None:
+        bound[name] = bound[table]
+        objects.run(stmt)  # a new object for `name = table.copy()`
+
     def add_step(
         record: OpRecord,
         inputs: Sequence[str],
@@ -523,6 +570,7 @@ def _parse(
         parents = tuple(bound[v] for v in inputs)
         result.steps.append(Step(record, parents, output, name, *span))
         bound[output] = len(result.steps) - 1
+        objects.new(output)
         if pending:  # now there is a table to run them on
             block = pending[:]
             pending.clear()
@@ -585,11 +633,47 @@ def _parse(
         name = step_name(label, CustomCode)
         result.steps.append(Step(record, (bound[input_var],), output, name, start, end))
         remember(block)
+        before = set(bound)
         for stale in flow.names:
             bound.pop(stale, None)
         bound[output] = len(result.steps) - 1
-        if (table := flow.aliases.get(output)) is not None:
-            bound[table] = bound[output]
+        for stmt in block:
+            objects.run(stmt)
+        for other in objects.same(output) - {output}:
+            if other in before or _read_later(other, rest):
+                bound[other] = bound[output]
+
+    def second_name(block: list[ast.stmt], rest: Sequence[ast.stmt]) -> int | None:
+        """Where a custom block has to be split for a second name of its table.
+
+        `df["a"] = 1` + `df = df.head(2)`: another name of the table (`raw = df`) has the
+        result of the first part, `df` that of the second. After the first statement, if the
+        block changes or names a table that is not its result (`old = df.copy()`).
+        """
+        names = objects.copy()
+        changed: set[int] = set()
+        renamed: set[str] = set()
+        for i, stmt in enumerate(block):
+            changes = {names.of[n] for n in _stmt_mutations(stmt) if n in names.of}
+            bindings = _stmt_bindings(stmt)
+            for name in sorted(bindings & names.of.keys()):
+                others = sorted(names.same(name) - bindings)
+                if not any(_read_later(n, [*block[i + 1 :], *rest]) for n in others):
+                    continue
+                if names.of[name] in changed:
+                    return i
+                if names.of[name] in changes:
+                    msg = f"{others[0]!r} is the same table as {name!r}, which is changed here"
+                    raise ParseError(f"{msg} and replaced in one statement", stmt.lineno)
+            changed |= changes
+            names.run(stmt)
+            renamed -= bindings
+            if (alias := _alias(stmt, {**bound, **dict.fromkeys(renamed, 0)})) is not None:
+                renamed.add(alias[0])
+        result = names.same(output) if (output := _flow(block, bound).output) in names.of else ()
+        lost = {n for n in renamed if _read_later(n, rest)}
+        lost |= {n for n in bound if names.of.get(n) in changed}
+        return 1 if len(block) > 1 and lost - set(result) else None
 
     def recognise(stmt: ast.stmt, scope: dict[str, int]) -> tuple[type[Op], Match] | None:
         """The op with the code `stmt`, as it is or with the script's constants written out."""
@@ -707,6 +791,7 @@ def _parse(
         lineno, end_lineno = func.lineno, call.end_lineno or call.lineno
         result.steps.append(Step(record, (bound[arg.id],), assign[0], name, lineno, end_lineno))
         bound[assign[0]] = len(result.steps) - 1
+        objects.new(assign[0])
         return True
 
     def is_plot(block: list[ast.stmt]) -> bool:
@@ -721,17 +806,16 @@ def _parse(
         """How many statements at the start of `block` are taken one by one (`take`).
 
         Without a table: all but custom code on a table made by the ones before. Else those
-        that read files, if the rest does not work on the tables there were.
+        that read files, if the rest does not work on the tables there were, or all, if they
+        only give names (`raw = df`, `k = 1`).
         """
         mark = known.mark()
         scope = dict(bound)
-        count, reads_file = 0, False
+        count, reads_file, renames = 0, False, False
         for stmt in block:
             output = None
             if (alias := _alias(stmt, scope)) is not None:
-                if bound:
-                    break
-                output = alias[0]
+                output, renames = alias[0], True
             elif (found := recognise(stmt, scope)) is not None:
                 if bound and found[1].inputs:
                     break
@@ -749,6 +833,8 @@ def _parse(
             count += 1
         known.back(mark)
         if bound:
+            if renames:
+                return count if count == len(block) else 0
             names = names_of(block[count:])
             if not reads_file or (names.now | names.later | names.binds) & set(bound):
                 return 0
@@ -760,7 +846,7 @@ def _parse(
         span = (stmt.lineno, stmt.end_lineno or stmt.lineno)
         if (alias := _alias(stmt, bound)) is not None:
             remember([stmt], of_table=True)
-            bound[alias[0]] = bound[alias[1]]
+            rename(stmt, *alias)
         elif (match := recognise(stmt, bound)) is not None:
             op, found = match
             remember([stmt], of_table=True)
@@ -821,8 +907,8 @@ def _parse(
                 continue
             match = recognise(stmt, scope)
             if match is None:
-                if (start := _second_result(block, bound)) is not None:
-                    process(block[:start], block[start:])
+                if (start := second_name(block, rest) or _second_result(block, bound)) is not None:
+                    process(block[:start], [*block[start:], *rest])
                     process(block[start:], rest)
                 else:
                     custom(block, rest)
@@ -834,7 +920,7 @@ def _parse(
             if match is None:
                 alias = _alias(stmt, bound)
                 assert alias is not None
-                bound[alias[0]] = bound[alias[1]]
+                rename(stmt, *alias)
                 continue
             op, found = match
             name = step_name(comment_above(stmt.lineno), op)
