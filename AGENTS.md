@@ -105,7 +105,8 @@ feature without a row saying where it went or which owner decision dropped it. O
   - `codegen.py` / `parser.py`: script for a node path or the whole tree / back to steps
     (`definitions.py`: imports, constants, functions that custom steps take along);
     `codegen.render()` / `Session.render_code()` also return each node's line span;
-    `codegen.blocks(..., unique=True)`: one variable per step (notebooks).
+    `codegen.blocks(..., unique=True)`: one variable per step (notebooks). No table has -0.0
+    (`Session._apply`); a step that gave some is marked (`OpRecord.zeros`): `ZEROS_CODE`.
   - `notebooks.py`: the tree as notebook cells (`cells()`: imports cell + one cell per step,
     defines / uses / cell-local names) -> marimo `.py` (`to_marimo`; names a step binds
     besides its variable get marimo's `_` prefix) or `.ipynb` (`to_ipynb`, nbformat 4.5);
