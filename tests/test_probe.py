@@ -335,13 +335,32 @@ def test_detect_csv_thousands_and_headerless_dates(tmp_path: pathlib.Path) -> No
             {"0": [1, 2, 3], "1": ["1", "Miete", "01.02.2024"], "2": [12.5, 1234.56, 7.0]},
             id="date-in-free-text-no-header",
         ),
+        pytest.param(
+            '"Tag\r\n(Buchung)";Betrag\r\n01.02.2024;1.234,56\r\n',
+            {"Tag\r\n(Buchung)": ["01.02.2024"], "Betrag": [1234.56]},
+            id="crlf-in-a-name",
+        ),
+        pytest.param(
+            ";;\n01.02.2024;x;1.234,56\n15.03.2024;y;2.345,00\n",
+            {
+                "Unnamed: 0": ["01.02.2024", "15.03.2024"],
+                "Unnamed: 1": ["x", "y"],
+                "Unnamed: 2": [1234.56, 2345.0],
+            },
+            id="empty-header-row",
+        ),
+        pytest.param(
+            "item;price\na;1.234,56\nb;0.000,00\nc;12,50\n",
+            {"item": ["a", "b", "c"], "price": [1234.56, 0.0, 12.5]},
+            id="zero-in-groups",
+        ),
     ],
 )
 def test_detect_csv_thousands_leaves_other_columns_alone(
     tmp_path: pathlib.Path, text: str, expected: dict[str, list[object]]
 ) -> None:
     path = tmp_path / "data.csv"
-    path.write_text(text, encoding="utf-8")
+    path.write_text(text, encoding="utf-8", newline="")
     params = sources.ReadCsv.Params(path=str(path), **detected_params(detect_csv(path)))
     assert sources.ReadCsv.apply(params).to_dict("list") == expected
 
@@ -380,6 +399,9 @@ def test_detect_csv_thousands_text_column_with_other_text(tmp_path: pathlib.Path
     [
         "1;1.5;12,50\n2;2;1.234,56\n",  # no header row
         "a;a;b\n01.02.2024;x;1.234,56\n;y;2.345,00\n",  # `a` twice
+        "a;a;b\n01.02.2024;x;1.234,56\n,5;y;2.345,00\n",  # also numbers for pandas
+        "a;a;b\n01.02.2024;x;1.234,56\n-inf;y;2.345,00\n",
+        "a;a;b\n01.02.2024;x;1.234,56\n#N/A N/A;y;2.345,00\n",
         "a;b\nx;01.02.2024;1.234,56\n",  # the first column is the index
         "host;price\n10.0.0.1;12,50\n10.100.100.200;9,99\n",  # not needed for the prices
         "weight;price\n0.500;12,50\n1.250;9,99\n",  # no grouped number starts with 0
@@ -666,6 +688,24 @@ def test_detect_csv_timestamp_columns(tmp_path: pathlib.Path) -> None:
     assert detected.timestamp_columns == ("ts", "iso")
     df = pd.read_csv(path, parse_dates=list(detected.timestamp_columns))
     assert all(pd.api.types.is_datetime64_any_dtype(df[c]) for c in ("ts", "iso"))
+
+
+@pytest.mark.parametrize(
+    ("text", "name"),
+    [
+        ('"start"  "a b"\n' + "2026-01-01T10:00:00  1\n" * 12, "start"),
+        ('"start\r\ntime";n\r\n2026-01-01 10:00:00;1\r\n', "start\r\ntime"),
+    ],
+)
+def test_detect_csv_names_in_quotes_are_those_of_pandas(
+    tmp_path: pathlib.Path, text: str, name: str
+) -> None:
+    path = tmp_path / "data.csv"
+    path.write_text(text, encoding="utf-8", newline="")
+    params = detected_params(detect_csv(path))
+    assert params["parse_dates"] == [name]
+    df = sources.ReadCsv.apply(sources.ReadCsv.Params(path=str(path), **params))
+    assert df[name].iloc[0] == pd.Timestamp("2026-01-01 10:00")
 
 
 def test_detect_csv_timestamp_columns_need_one_shape_and_a_header(tmp_path: pathlib.Path) -> None:

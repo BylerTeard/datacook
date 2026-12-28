@@ -85,8 +85,8 @@ _ISO_DATE_RE = re.compile(
 _ISO_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?Z?$")
 """A timestamp pandas parses the same way everywhere: ISO-8601 date and time, no offset."""
 _NA_MARKERS = frozenset({
-    "", "#N/A", "#NA", "-NaN", "-nan", "<NA>", "N/A", "NA", "NULL", "NaN", "None", "n/a",
-    "nan", "null",
+    "", "#N/A", "#N/A N/A", "#NA", "-1.#IND", "-1.#QNAN", "-NaN", "-nan", "1.#IND", "1.#QNAN",
+    "<NA>", "N/A", "NA", "NULL", "NaN", "None", "n/a", "nan", "null",
 })  # fmt: skip
 _BOOL_VALUES = frozenset({"true", "false"})
 _EXCEL_SEP_RE = re.compile(r"^sep=(.)$", re.IGNORECASE)
@@ -322,10 +322,13 @@ def _parse_csv_rows(
 ) -> list[list[str]]:
     if sep == r"\s+":
         rows: list[list[str]] = []
+        quote = re.escape(quotechar)
+        token = re.compile(rf"{quote}((?:[^{quote}]|{quote}{quote})*){quote}(?!\S)|(\S+)")
         for line in text.splitlines():
-            stripped = line.strip()
-            if stripped:
-                rows.append(re.split(r"\s+", stripped))
+            if line.strip():
+                found = token.finditer(line)
+                doubled = quotechar * 2
+                rows.append([m[2] or m[1].replace(doubled, quotechar) for m in found])
                 if len(rows) >= limit:
                     break
         return rows
@@ -727,10 +730,13 @@ def _check_thousands(
     """
     sep, point = re.escape(thousands), re.escape(decimal)
     tail = rf"(?:{point}\d*)?(?:[eE][+-]?\d+)?"
-    number = re.compile(rf"[+-]?\d+{tail}")
+    number = re.compile(
+        rf"[+-]?(?:\d+{tail}|{point}\d+(?:[eE][+-]?\d+)?|inf|infinity)", re.IGNORECASE
+    )
     group = r"\d{2,3}" if thousands == "," else r"\d{3}"  # also Indian lakhs: 12,34,567
-    # `0.00` is 0 with and without the separator
-    grouped = re.compile(rf"[+-]?(?:[1-9]\d{{0,2}}(?:{sep}{group})*{sep}\d{{3}}{tail}|0{sep}00+)")
+    # `0.00` is 0 with and without the separator, and so is `0.000,00`
+    zeros = rf"0{sep}00+|0(?:{sep}000)+{point}0*"
+    grouped = re.compile(rf"[+-]?(?:[1-9]\d{{0,2}}(?:{sep}{group})*{sep}\d{{3}}{tail}|{zeros})")
     data = rows if header is None else rows[1:]
     names = [name or f"Unnamed: {i}" for i, name in enumerate(rows[0])]  # as pandas names them
     if header is None or any(len(row) > len(names) for row in data):
@@ -941,6 +947,12 @@ def detect_csv(
         doublequote=doublequote,
         skipinitialspace=skipinitialspace,
     )
+
+    first = next((line for line in active_lines if line.strip(" ")), "")
+    if len(sep) == 1 and sep in first and not first.replace(sep, "").strip():
+        rows.insert(0, first.split(sep))  # `;;`: pandas takes it as a header without names
+    if rows and "\r\n" in text and not re.search(r"(?<!\r)\n", text):
+        rows[0] = [name.replace("\n", "\r\n") for name in rows[0]]  # inside quotes, as in the file
 
     index_col: Literal[False] | None = None
     if _detect_trailing_delimiter(rows):
