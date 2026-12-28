@@ -544,7 +544,8 @@ class Split(_ExpandOp):
     @classmethod
     def python_strings(cls, params: Params) -> bool:
         # str.split has no flags argument to bypass Arrow's ASCII character classes.
-        return params.regex and params.pat is not None and _needs_python_regex(params.pat)
+        # Patterns only RE2 knows (`[^\p{L}\d]+`) stay in Arrow, as in the other text ops.
+        return params.regex and params.pat is not None and bool(_regex_kwargs(params.pat))
 
     @classmethod
     def strips(cls, params: Params) -> bool:

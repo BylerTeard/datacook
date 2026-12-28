@@ -112,6 +112,13 @@ def test_split_regex_keeps_unicode_words() -> None:
     assert result["s_0"].dtype == result["s_1"].dtype == data["s"].dtype
 
 
+def test_split_regex_that_only_arrow_knows() -> None:
+    data = pd.DataFrame({"s": ["Müller-Hans 2"]}).convert_dtypes(dtype_backend="pyarrow")
+    params = Split.Params(column="s", pat=r"[^\p{L}\d]+", regex=True)  # Python's re has no \p
+    result = Split.apply(params, data)
+    assert result.iloc[0].tolist() == ["Müller-Hans 2", "Müller", "Hans", "2"]
+
+
 def test_extract_named_group_with_lookahead() -> None:
     data = pd.DataFrame({"s": ["ABC 3"]}).convert_dtypes(dtype_backend="pyarrow")
     params = Extract.Params(column="s", pat=r"(?P<name>[A-Z]+)(?= )")
