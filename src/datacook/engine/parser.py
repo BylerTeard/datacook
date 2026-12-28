@@ -345,12 +345,14 @@ def _alias(stmt: ast.stmt, bound: dict[str, int]) -> tuple[str, str] | None:
 def _other_kind(error: Exception) -> bool:
     """Whether an op's params reject the kind of an argument, not its value.
 
-    pandas takes several kinds for many arguments (a list of new values, `labels=False`): valid
-    code that the op cannot express, so it is not this op. `kind="bogus"` is an error.
+    pandas takes several kinds for many arguments (a list of new values, `labels=False`) and
+    empty lists (`df[[]]`): valid code that the op cannot express, so it is not this op.
+    `kind="bogus"` is an error.
     """
     return isinstance(error, pydantic.ValidationError) and any(
         e["type"].endswith("_type")
         or (e["type"] == "literal_error" and isinstance(e["input"], (list, tuple, dict)))
+        or (e["type"] == "too_short" and not e["input"])
         for e in error.errors(include_url=False, include_context=False)
     )
 

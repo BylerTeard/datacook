@@ -6,7 +6,7 @@ The old pandastools accessor ops (`index_to_secs`, `detect_gaps`, `tolerance_ban
 plain pandas expressions here. See `datacook.engine.timecol` for the time column.
 """
 
-from typing import TYPE_CHECKING, Any, Literal, Self
+from typing import TYPE_CHECKING, Any, Literal, Self, get_args
 lazy import ast
 lazy import copy
 
@@ -574,11 +574,19 @@ class Rolling(series.ColumnOp):
         else:
             rolling, column = links[0], series.item_key(links[1])
         func = links[2]
-        if rolling.name != "rolling" or func.kind != "call" or func.args or func.kwargs:
+        if (
+            rolling.name != "rolling"
+            or func.kind != "call"
+            or func.name not in get_args(WindowFunc.__value__)  # e.g. `.skew()`: user code
+            or func.args
+            or func.kwargs
+        ):
             return None
         args, kwargs = rolling.literal_args()
         if len(args) != 1 or not isinstance(column, str):
             return None
+        if isinstance(args[0], str) and kwargs.get("on") is None:
+            return None  # a duration on a time index (`rolling("7D")`): user code
         options = {"window": args[0], "func": func.name, **kwargs}
         if "on" in options:
             options["time_column"] = options.pop("on")
@@ -622,7 +630,13 @@ class Expanding(series.ColumnOp):
         if column is None or len(links) != 3 or links[1].name != "expanding":  # noqa: PLR2004
             return None
         func = links[2]
-        if func.kind != "call" or func.args or func.kwargs or links[1].args:
+        if (
+            func.kind != "call"
+            or func.name not in get_args(WindowFunc.__value__)  # e.g. `.skew()`: user code
+            or func.args
+            or func.kwargs
+            or links[1].args
+        ):
             return None
         _args, kwargs = links[1].literal_args()
         return column, {"func": func.name, **kwargs}

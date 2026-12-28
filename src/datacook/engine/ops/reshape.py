@@ -250,6 +250,10 @@ class Crosstab(base.Op):
         found = base.CallOp.literal_args(call, 2)
         if columns is None or len(index) != len(rows.elts) or found is None or found[0]:
             return None
+        if not set(found[1]) <= set(cls.Params.model_fields) - {"index", "columns"}:
+            return None  # e.g. `rownames=...`: user code
+        if found[1].get("normalize") in (0, 1):
+            return None  # pandas also takes `True` / `False` and `0` / `1`: user code
         params = cls.Params(index=index, columns=columns, **found[1])
         return series.confirm(cls, params, [var], output, stmt)
 
