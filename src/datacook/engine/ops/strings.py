@@ -9,6 +9,7 @@ import re
 from typing import TYPE_CHECKING, Any, Literal, Self
 
 from pydantic import Field, model_validator
+lazy import pandas as pd
 
 from datacook.engine import categories, frames
 from datacook.engine.ops import base, series
@@ -17,8 +18,6 @@ from datacook.i18n import N_, _
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
-
-    import pandas as pd
 
     from datacook.engine.frames import Frame
 
@@ -59,6 +58,29 @@ class Strip(TextOp):
         )
 
 
+def _needs_python_regex(pat: str) -> bool:
+    """RE2 uses ASCII character classes and does not support look-around."""
+    return re.search(r"\\[bBdDsSwW]|\(\?<?[=!]", pat) is not None
+
+
+def _regex_kwargs(pat: str) -> dict[str, int]:
+    if not _needs_python_regex(pat):
+        return {}
+    # A flag makes pandas use Python's re on Arrow strings. Keep an explicit
+    # (?a) and emit the integer so scripts need no re import.
+    try:
+        flags = re.compile(pat).flags
+    except re.error:
+        return {}  # pandas reports it
+    return {"flags": flags & int(re.UNICODE | re.ASCII)}
+
+
+def _remove_regex_flags(kwargs: dict[str, Any]) -> None:
+    # series.confirm checks that regenerating the call gives exactly these flags.
+    if kwargs.get("flags") in (re.UNICODE, re.ASCII):
+        del kwargs["flags"]
+
+
 class Replace(TextOp):
     id = "str_replace"
     title = _("Replace text")
@@ -77,6 +99,20 @@ class Replace(TextOp):
         )
         case: bool | None = Field(None, title=N_("Case sensitive"))
         n: int = Field(-1, title=N_("Replacements per cell"), ge=-1, description=N_("-1: all"))
+
+    @classmethod
+    def call_args(cls, params: Params) -> tuple[list[Any], dict[str, Any]]:
+        args, kwargs = super().call_args(params)
+        if params.regex:
+            kwargs.update(_regex_kwargs(params.pat))
+        return args, kwargs
+
+    @classmethod
+    def match_expr(cls, node: ast.expr, var: str) -> tuple[str, dict[str, Any]] | None:
+        match = super().match_expr(node, var)
+        if match is not None:
+            _remove_regex_flags(match[1])
+        return match
 
 
 class Slice(TextOp):
@@ -165,7 +201,15 @@ def _test_kwargs(params: Any) -> dict[str, Any]:
         kwargs["case"] = False
     if not params.regex:
         kwargs["regex"] = False
+    elif params.mode in ("contains", "fullmatch"):
+        kwargs.update(_regex_kwargs(params.pat))
     return kwargs
+
+
+def _python_match(params: _TestOptions) -> bool:
+    # Unlike contains and fullmatch, str.match drops an explicit re.UNICODE
+    # before calling the Arrow backend. Use Python strings for that call only.
+    return params.mode == "match" and _needs_python_regex(params.pat)
 
 
 class Test(TextOp):
@@ -183,6 +227,50 @@ class Test(TextOp):
             description=N_("Empty: replace the columns. Otherwise the results are new columns."),
         )
 
+    @classmethod
+    def call(cls, params: _TestOptions, obj: pd.Series, **kwargs: Any) -> pd.Series:
+        if _python_match(params) and isinstance(obj.dtype, pd.ArrowDtype):
+            obj = obj.astype("string[python]")
+        return getattr(obj.str, params.mode)(params.pat, **_test_kwargs(params), **kwargs)
+
+    @classmethod
+    def call_code(cls, params: _TestOptions, source: str, indent: int = 0, **kwargs: Any) -> str:
+        if _python_match(params):
+            source += (
+                f'.astype("string[python]" if isinstance({source}.dtype, pd.ArrowDtype) '
+                f"else {source}.dtype)"
+            )
+        return base.format_call(
+            f"{source}.str.{params.mode}",
+            [base.literal(params.pat)],
+            {**_test_kwargs(params), **kwargs},
+            indent,
+        )
+
+    @classmethod
+    def match_expr(
+        cls, node: ast.expr, var: str, *, filtered: bool = False
+    ) -> tuple[str, dict[str, Any]] | None:
+        chain = series.unchain(node)
+        if chain is None:
+            return None
+        column = series.chain_column(*chain, var)
+        links = chain[1]
+        if len(links) == 4 and links[1].name == "astype":  # noqa: PLR2004
+            del links[1]  # checked by regenerating the code
+        if column is None or len(links) != 3 or links[1] != series.Link("attr", "str"):  # noqa: PLR2004
+            return None
+        call = links[2]
+        if call.kind != "call" or cls._method_options(call.name) is None:
+            return None
+        args, kwargs = call.literal_args()
+        if len(args) != 1 or (filtered and kwargs.pop("na", None) is not False):
+            return None
+        _remove_regex_flags(kwargs)
+        if not set(kwargs) <= {"case", "regex"}:
+            return None
+        return column, {"mode": call.name, "pat": args[0], **kwargs}
+
 
 class FilterText(base.Op):
     id = "filter_text"
@@ -198,8 +286,7 @@ class FilterText(base.Op):
 
     @classmethod
     def _mask(cls, params: Params, column: pd.Series) -> pd.Series:
-        kwargs = _test_kwargs(params)
-        return getattr(column.str, params.mode)(params.pat, **kwargs, na=False)
+        return Test.call(params, column, na=False)
 
     @classmethod
     def apply(cls, params: Params, *inputs: Frame) -> Frame:
@@ -218,14 +305,11 @@ class FilterText(base.Op):
     @classmethod
     def to_code(cls, params: Params, inputs: Sequence[str], output: str) -> str:
         var = inputs[0]
-        func = f"{series.column_code(var, params.column)}.str.{params.mode}"
-        mask = base.format_call(
-            func, [base.literal(params.pat)], {**_test_kwargs(params), "na": False}
-        )
+        mask = Test.call_code(params, series.column_code(var, params.column), na=False)
         return f"{output} = {var}[{'~' if params.invert else ''}{mask}]"
 
     @classmethod
-    def from_code(cls, stmt: ast.stmt, bound: Mapping[str, Any]) -> base.Match | None:  # noqa: PLR0911
+    def from_code(cls, stmt: ast.stmt, bound: Mapping[str, Any]) -> base.Match | None:
         assign = base.assignment(stmt)
         if assign is None:
             return None
@@ -239,29 +323,14 @@ class FilterText(base.Op):
         invert = isinstance(mask, ast.UnaryOp) and isinstance(mask.op, ast.Invert)
         if isinstance(mask, ast.UnaryOp) and invert:
             mask = mask.operand
-        chain = series.unchain(mask)
-        if chain is None:
-            return None
-        column = series.chain_column(*chain, var)
-        links = chain[1]
-        if column is None or len(links) != 3 or links[1] != series.Link("attr", "str"):  # noqa: PLR2004
-            return None
-        call = links[2]
         try:
-            args, kwargs = call.literal_args()
+            match = Test.match_expr(mask, var, filtered=True)
         except ValueError:
             return None
-        if call.kind != "call" or len(args) != 1 or kwargs.pop("na", None) is not False:
+        if match is None:
             return None
-        if not set(kwargs) <= set(_TestOptions.model_fields) - {"mode", "pat"}:
-            return None  # e.g. `flags=...`: user code
-        params = cls.Params(
-            column=column,
-            mode=call.name,  # ty: ignore[invalid-argument-type]
-            pat=args[0],
-            invert=invert,
-            **kwargs,
-        )
+        column, options = match
+        params = cls.Params(column=column, invert=invert, **options)
         return series.confirm(cls, params, [var], output, stmt)
 
 
@@ -400,7 +469,7 @@ class Extract(_ExpandOp):
 
     @classmethod
     def call(cls, params: Params) -> tuple[list[Any], dict[str, Any]]:
-        return [params.pat], {}
+        return [params.pat], _regex_kwargs(params.pat)
 
     @classmethod
     def names(cls, params: Params) -> list[str] | None:
@@ -417,8 +486,9 @@ class Extract(_ExpandOp):
     def params_from(
         cls, column: str, args: list[Any], kwargs: dict[str, Any], prefix: str
     ) -> Params | None:
+        _remove_regex_flags(kwargs)
         if len(args) != 1 or kwargs:
-            return None  # e.g. `flags=...`: user code
+            return None
         return cls.Params(column=column, pat=args[0], prefix=_prefix_param(prefix, column))
 
 
