@@ -184,7 +184,13 @@ GOLDEN = {
         'df = df.groupby(["s"], as_index=False, dropna=False).agg(**{"mean x": ("x", "mean")})'
     ),
     "concat": "df = pd.concat([df, df_right], ignore_index=True)",
-    "concat_columns": 'df = pd.concat([df, df_right], axis="columns", join="inner")',
+    "concat_columns": (
+        "df = pd.concat(\n"
+        "    [df.reset_index(drop=True), df_right.reset_index(drop=True)],\n"
+        '    axis="columns",\n'
+        '    join="inner",\n'
+        ")"
+    ),
     "unpivot": 'df = df.melt(id_vars=["k"], value_vars=["x", "i"], var_name="variable")',
     "unpivot_all": 'df = df.melt(var_name="column")',
     "pivot": (

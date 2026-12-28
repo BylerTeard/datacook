@@ -231,7 +231,8 @@ class Concat(base.Op):
     id = "concat"
     title = _("Concatenate")
     description = _(
-        "Stack two or more tables: rows below each other (columns matched by name) or side by side."
+        "Stack two or more tables: rows below each other (columns matched by name) or"
+        " side by side (rows matched by position)."
     )
     category = categories.COMBINE
     icon = "mdi.table-plus"
@@ -267,10 +268,14 @@ class Concat(base.Op):
 
     @classmethod
     def apply(cls, params: Params, *inputs: Frame) -> Frame:
-        return pd.concat(list(inputs), **cls._kwargs(params))
+        if params.axis == "columns":
+            inputs = tuple(frame.reset_index(drop=True) for frame in inputs)
+        return pd.concat(inputs, **cls._kwargs(params))
 
     @classmethod
     def to_code(cls, params: Params, inputs: Sequence[str], output: str) -> str:
+        if params.axis == "columns":
+            inputs = [f"{name}.reset_index(drop=True)" for name in inputs]
         frames = f"[{', '.join(inputs)}]"
         call = base.format_call("pd.concat", [frames], cls._kwargs(params), len(output) + 3)
         return f"{output} = {call}"
@@ -287,15 +292,19 @@ class Concat(base.Op):
             and len(value.args) == 1
             and isinstance(items := value.args[0], ast.List)
             and len(items.elts) >= cls.n_inputs
-            and all(isinstance(e, ast.Name) and e.id in bound for e in items.elts)
         ):
             return None
-        inputs = [e.id for e in items.elts if isinstance(e, ast.Name)]
         found = base.CallOp.literal_args(value, 1)
         if found is None:
             return None
         kwargs = found[1]
         axis = "columns" if kwargs.get("axis") == "columns" else "rows"
+        inputs = []
+        for item in items.elts:
+            frame = base.strip_tail(item, ".reset_index(drop=True)") if axis == "columns" else item
+            if not isinstance(frame, ast.Name) or frame.id not in bound:
+                return None
+            inputs.append(frame.id)
         options = {k: kwargs[k] for k in ("join", "sort") if k in kwargs}
         params = cls.Params(axis=axis, **options)
         return series.confirm(cls, params, inputs, output, stmt)
