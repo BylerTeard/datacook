@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import functools
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 lazy import ast
+lazy import copy
 lazy import io
 lazy import itertools
 lazy import json
@@ -2188,13 +2189,27 @@ class InlineData(base.Op):
                 for k, col in data.items()
             }
 
+    @staticmethod
+    def _table(data: dict[str, list[Any]]) -> dict[str, list[Any]]:
+        """`data` with `pd.NA` as the missing values next to long whole numbers.
+
+        With None, pandas builds the column from floats, which round numbers above 2**53.
+        """
+        return {
+            name: [pd.NA if v is None else v for v in column]
+            if any(type(v) is int and abs(v) > _EXACT_FLOAT_INTEGERS for v in column)
+            and all(v is None or type(v) is int for v in column)
+            else column
+            for name, column in data.items()
+        }
+
     @classmethod
     def apply(cls, params: Params, *inputs: Frame) -> Frame:
-        return pd.DataFrame(params.data).convert_dtypes(dtype_backend="pyarrow")
+        return pd.DataFrame(cls._table(params.data)).convert_dtypes(dtype_backend="pyarrow")
 
     @classmethod
     def to_code(cls, params: Params, inputs: Sequence[str], output: str) -> str:
-        data = base.literal(params.data)
+        data = base.literal(cls._table(params.data))
         return f'{output} = pd.DataFrame({data}).convert_dtypes(dtype_backend="pyarrow")'
 
     @classmethod
@@ -2212,8 +2227,18 @@ class InlineData(base.Op):
             and len(value.func.value.args) == 1
         ):
             return None
+        table = copy.deepcopy(value.func.value.args[0])
+        missing = 0
+        for node in ast.walk(table):
+            if isinstance(node, ast.List):
+                found = [base.dotted_name(item) == "pd.NA" for item in node.elts]
+                node.elts = [ast.Constant(None) if na else v for na, v in zip(found, node.elts)]
+                missing += sum(found)
         try:
-            data = base.literal_value(value.func.value.args[0])
+            data = base.literal_value(table)
         except ValueError:
             return None
-        return base.Match(cls.Params(data=data), (), output)
+        params = cls.Params(data=data)
+        if missing:  # as `_table` writes it, not the user's own
+            return series.confirm(cls, params, (), output, stmt)
+        return base.Match(params, (), output)

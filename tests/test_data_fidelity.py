@@ -900,3 +900,37 @@ def test_other_steps_name_the_column_with_long_integers(
         session.materialize(session.add(record, [table.id]).id)
     converted = session.add(columns.ChangeDtypes.record(dtype={"id": "Int64"}), [table.id])
     session.materialize(session.add(record, [converted.id]).id)
+
+
+# --- long ids next to a missing value ------------------------------------------------------
+
+
+@pytest.mark.parametrize("ids", [[SNOWFLAKE, None], [2**64 - 1, None, 3], [-SNOWFLAKE, None]])
+def test_table_data_keeps_the_digits(session: Session, ids: list[int | None]) -> None:
+    data = {"id": ids, "n": [1, None, 2][: len(ids)], "s": ["a", None, "b"][: len(ids)]}
+    result = compute(session, sources.InlineData.record(data=data))
+    assert [None if v is pd.NA else v for v in result["id"]] == ids
+    assert [str(dtype) for dtype in result.dtypes[1:]] == ["int64[pyarrow]", "string[pyarrow]"]
+    code = session.code()
+    assert code.count("pd.NA") == 1  # only where it is needed
+
+
+@pytest.mark.parametrize("backend", ["pyarrow", "numpy_nullable", None])
+def test_infer_types_refuses_to_change_digits(session: Session, backend: str | None) -> None:
+    record = columns.ConvertDtypes.record(dtype_backend=backend)
+
+    def infer(ids: list[Any]) -> list[Any]:
+        op = session.registry[record.op_id]
+        return op.apply(record.params, pd.DataFrame({"id": pd.Series(ids, dtype=object)}))[
+            "id"
+        ].tolist()
+
+    with pytest.raises(OpError, match=f"'id': {SNOWFLAKE} would become 1234567890123456768"):
+        infer([SNOWFLAKE, None])
+    with pytest.raises(OpError, match=r"uint64\[pyarrow\] instead"):
+        infer([2**64 - 1, None])
+    assert infer([2**70 + 1, None]) == [2**70 + 1, None]  # stays an object column
+    assert infer([SNOWFLAKE, pd.NA]) == [SNOWFLAKE, pd.NA]
+    assert infer([SNOWFLAKE, 1]) == [SNOWFLAKE, 1]
+    assert infer([2**60, None, 1]) == [2**60, pd.NA, 1]  # a float holds it
+    assert infer([str(SNOWFLAKE), None]) == [str(SNOWFLAKE), pd.NA]

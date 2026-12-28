@@ -407,6 +407,8 @@ def literal(value: Any) -> str:  # noqa: PLR0911
             return f'float("{value}")'
         case type():  # `str` as a converter
             return value.__name__
+        case _ if value is pd.NA:
+            return "pd.NA"
         case _:
             return repr(value)
 
