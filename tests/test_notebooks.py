@@ -655,3 +655,20 @@ def test_percent_marker_inside_multiline_string_is_ignored(session: Session) -> 
         steps = notebooks.add_steps(notebooks.parse(script, other.registry))
         edits.apply_all(other, steps)
         assert other.materialize(steps[-1].node_id)["t"][0] == session.materialize(c.id)["t"][0]
+
+
+def test_imports_of_every_cell_are_kept(session: Session) -> None:
+    """They were dropped, and so was the text above a cell that makes no step."""
+    text = (
+        "# %%\nimport re\nimport pandas as pd\n\n"
+        "# %% [markdown]\n# Settings\n\n# %%\nword = 'x'\n\n"
+        "# %% [markdown]\n# The data\n\n# %%\n"
+        'df = pd.DataFrame({"a": [1]}).convert_dtypes(dtype_backend="pyarrow")\n\n'
+        "# %% Escape\nfrom math import pi\ndf['b'] = re.escape(word) * int(pi)\n"
+    )
+    first, second = notebooks.parse(text, session.registry)
+    assert first.comment == "Settings\n\nThe data"
+    assert second.name == "Escape"
+    assert second.record == code.CustomCode.record(
+        code="import re\nword = 'x'\nfrom math import pi\ndf['b'] = re.escape(word) * int(pi)"
+    )

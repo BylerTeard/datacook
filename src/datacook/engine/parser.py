@@ -10,8 +10,13 @@ assigns (`_flow`); with both (`df["b"] = 1` + `new = df[...]`) it becomes two st
 aliases (`a = b`, `a = b.copy(deep=False)`) only rebind names. Custom code on a branch
 variable (or with blank lines, only comments, or a result that is not seen to be in `df`) is
 generated as `def custom_step(df): ...` + `out = custom_step(var.copy(deep=False))` and
-parsed back. Leading imports are skipped, and so are the plot blocks of an exported script
-(`# Plot: ...` blocks and the final `plt.show()`; the plots themselves are not read back).
+parsed back. The plot blocks of an exported script are skipped (`# Plot: ...` blocks and the
+final `plt.show()`; the plots themselves are not read back).
+
+A step's code has `df`, `pd` and `np` only, so imports, constants, functions and other
+statements that define names without a table (`engine.definitions`) are put at the top of the
+code of each custom step that uses them. A block of nothing but such statements is no step,
+unless one of them calls something and no step uses it.
 """
 
 import ast
@@ -22,6 +27,7 @@ from typing import TYPE_CHECKING
 import pydantic
 
 from datacook import i18n
+from datacook.engine.definitions import Definitions, names_of
 from datacook.engine.ops import Match, OpRecord, base
 from datacook.engine.ops.code import FUNCTION, VAR, CustomCode, dedent_body
 
@@ -278,7 +284,22 @@ def is_table_step(code: str) -> bool:
     except SyntaxError:
         return True
     flow = _flow(block, {VAR})
-    return flow.output == VAR and not flow.aliases and _second_result(block, {VAR}) is None
+    return (
+        VAR in flow.reads
+        and flow.output == VAR
+        and not flow.aliases
+        and _second_result(block, {VAR}) is None
+        and not _defines_only(block, {VAR})
+    )
+
+
+def _defines_only(block: Sequence[ast.stmt], tables: Collection[str]) -> bool:
+    known = Definitions(CustomCode.imports)
+    for stmt in block:
+        if not known.defines(stmt, tables):
+            return False
+        known.add(stmt, "", of_table=False)
+    return True
 
 
 class ParseError(ValueError):
@@ -367,10 +388,28 @@ def parse(
         module = ast.parse(text)
     except SyntaxError as e:
         raise ParseError(e.msg, e.lineno) from e
+    result, unused = _parse(text, module, registry, inputs, frozenset())
+    if unused:  # calls no step has: they get steps of their own
+        result, _unused = _parse(text, module, registry, inputs, unused)
+    return result
+
+
+def _parse(
+    text: str,
+    module: ast.Module,
+    registry: Registry[type[Op]],
+    inputs: Sequence[str],
+    own_steps: frozenset[ast.stmt],
+) -> tuple[ParsedScript, frozenset[ast.stmt]]:
+    """The steps, and the statements that call something but are in none of them.
+
+    `own_steps`: statements that are not left out though they only define names.
+    """
     lines = _split_lines(text)
     ops = list(registry)
     result = ParsedScript()
     bound: dict[str, int] = {name: -1 - i for i, name in enumerate(inputs)}
+    known = Definitions(CustomCode.imports)
 
     def comment_above(lineno: int) -> str | None:
         """`label` if line lineno-1 is `# label` and starts a block (blank line before)."""
@@ -393,9 +432,45 @@ def parse(
     def is_comment(lineno: int) -> bool:
         return lines[lineno - 1].lstrip().startswith("#")
 
+    def source(stmt: ast.stmt, *, comments: bool) -> str:
+        """The lines of `stmt` and the comment lines above it (or only its own part)."""
+        start, end = _start(stmt), stmt.end_lineno or stmt.lineno
+        before = lines[start - 1].encode()[: stmt.col_offset] if start == stmt.lineno else b""
+        after = lines[end - 1].encode()[stmt.end_col_offset or 0 :].strip()
+        if before.strip() or (after and not after.startswith(b"#")):
+            return ast.get_source_segment(text, stmt) or ast.unparse(stmt)
+        while comments and start > 1 and is_comment(start - 1):
+            start -= 1
+        return "\n".join(lines[start - 1 : end])
+
+    def remember(block: Sequence[ast.stmt], *, of_table: bool = False) -> None:
+        """Keep the statements of a step for the custom steps after it that use their names."""
+        n = len(known.items)
+        for i, stmt in enumerate(block):
+            unique = of_table or not known.defines(stmt, bound)
+            known.add(stmt, source(stmt, comments=i > 0), of_table=unique)
+        for item in known.items[n:]:
+            item.used = True
+
+    def definitions(block: list[ast.stmt]) -> bool:
+        """Remember a block that only defines names. False (nothing done): it does more."""
+        n = len(known.items)
+        for stmt in block:
+            if (
+                stmt in own_steps
+                or not known.defines(stmt, bound)
+                or recognise(stmt, bound) is not None
+            ):
+                del known.items[n:]
+                return False
+            known.add(stmt, source(stmt, comments=True), of_table=False)
+        return True
+
     def custom(block: list[ast.stmt], rest: Sequence[ast.stmt]) -> None:
         first, last = block[0], block[-1]
         flow = _flow(block, bound)
+        needed = known.needed(names_of(block), bound)
+        flow.reads += [name for name in needed.tables if name not in flow.reads]
         if len(flow.reads) > 1:
             names = ", ".join(repr(n) for n in flow.reads)
             msg = f"cannot import custom code using multiple tables or values ({names})"
@@ -416,7 +491,9 @@ def parse(
             start += 1
         while end < len(lines) and is_comment(end + 1):
             end += 1
-        code = "\n".join(lines[start - 1 : end])
+        code = "\n".join([*needed.code, *lines[start - 1 : end]])
+        for item in needed.definitions:
+            item.used = True
         if input_var != VAR:
             code = f"{input_var} = {VAR}\n{code}"
         if output != VAR:
@@ -428,6 +505,7 @@ def parse(
         record = OpRecord(CustomCode.id, CustomCode.Params(code=code))
         name = step_name(label, CustomCode)
         result.steps.append(Step(record, (bound[input_var],), output, name, start, end))
+        remember(block)
         for stale in flow.names:
             bound.pop(stale, None)
         bound[output] = len(result.steps) - 1
@@ -537,7 +615,10 @@ def parse(
                 last.end_lineno or last.lineno,
             )
             result.steps.append(step)
+            remember(block, of_table=True)
             bound[found.output] = len(result.steps) - 1
+            return
+        if definitions(block):
             return
         # dry run: are all statements aliases or recognised ops?
         scope = dict(bound)
@@ -559,6 +640,7 @@ def parse(
             scope[match[1].output] = 0
             plan.append((stmt, match))
         for stmt, match in plan:
+            remember([stmt], of_table=True)
             if match is None:
                 alias = _alias(stmt, bound)
                 assert alias is not None
@@ -576,9 +658,7 @@ def parse(
             result.steps.append(step)
             bound[found.output] = len(result.steps) - 1
 
-    body = list(module.body)
-    while body and isinstance(body[0], (ast.Import, ast.ImportFrom)):
-        body.pop(0)
+    body = module.body
     # blocks: separated by blank lines (codegen writes one step per block)
     block: list[ast.stmt] = []
     for i, stmt in enumerate(body):
@@ -594,4 +674,6 @@ def parse(
     if block:
         process(block, ())
     result.variables = {k: v for k, v in bound.items() if v >= 0}
-    return result
+    if not result.steps and (found := next((i for i in known.items if not i.is_import), None)):
+        raise ParseError("no statement that reads or makes a table", found.stmt.lineno)
+    return result, frozenset(item.stmt for item in known.unused())
