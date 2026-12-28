@@ -5190,9 +5190,11 @@ msgstr "Mehrdeutige Daten als TT/MM statt MM/TT interpretieren."
 msgid "Comment character"
 msgstr "Kommentarzeichen"
 
-#: datacook/engine/ops/sources.py:547
-msgid "Ignore lines starting with this character."
-msgstr "Zeilen ignorieren, die mit diesem Zeichen beginnen."
+#: datacook/engine/ops/sources.py:552
+msgid "Ignore this character and the rest of the line outside quoted fields."
+msgstr ""
+"Außerhalb von Anführungszeichen dieses Zeichen und den Rest der Zeile "
+"ignorieren."
 
 #: datacook/engine/ops/sources.py:559 datacook/engine/ops/sources.py:1269
 msgid "Character used to quote fields containing separators or line breaks."
@@ -6382,6 +6384,9 @@ msgid ""
 msgstr ""
 "Die folgenden Schritte verwenden Spalten, die der vorherige Schritt nicht "
 "hat: {columns}"
+
+#~ msgid "Ignore lines starting with this character."
+#~ msgstr "Zeilen ignorieren, die mit diesem Zeichen beginnen."
 
 #~ msgid "Drop groups"
 #~ msgstr "Gruppen entfernen"

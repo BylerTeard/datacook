@@ -48,7 +48,8 @@ def test_detect_german_erp_csv(tmp_path: pathlib.Path) -> None:
     assert detected.decimal == ","
     assert detected.thousands == "."
     assert detected.header == "infer"
-    assert detected.comment == "#"
+    assert detected.skiprows == 1
+    assert detected.comment is None
 
 
 def test_detect_hash_in_header_is_not_comment(tmp_path: pathlib.Path) -> None:
@@ -57,6 +58,12 @@ def test_detect_hash_in_header_is_not_comment(tmp_path: pathlib.Path) -> None:
     detected = detect_csv(path)
     assert detected.comment is None
     assert detected.sep == ","
+    assert detected.header == "infer"
+
+    path.write_text("# export\n#id,name,val\n1,a,10\n2,b,20\n", encoding="utf-8")
+    detected = detect_csv(path)
+    assert detected.skiprows == 1
+    assert detected.comment is None
     assert detected.header == "infer"
 
 

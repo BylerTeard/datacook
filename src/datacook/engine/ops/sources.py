@@ -551,7 +551,7 @@ class ReadCsv(ReadOp):
         comment: str | None = Field(
             None,
             title=N_("Comment character"),
-            description=N_("Ignore lines starting with this character."),
+            description=N_("Ignore this character and the rest of the line outside quoted fields."),
             min_length=1,
             max_length=1,
             json_schema_extra={

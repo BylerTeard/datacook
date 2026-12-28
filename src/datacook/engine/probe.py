@@ -40,6 +40,7 @@ JSON_SAMPLE_BYTES = 262_144
 SAMPLE_LINES = 40
 EXCEL_SAMPLE_ROWS = 30
 CANDIDATE_DELIMITERS = (",", ";", "\t", "|")
+_COMMENT_MARKERS = ("#", "%", ";")
 
 _EXTENSION_COMPRESSION: dict[str, str] = {
     ".gz": "gzip",
@@ -442,19 +443,24 @@ def _detect_delimiter(
     return "\t" if suffix == ".tsv" else ","
 
 
-def _detect_comment(
+def _detect_comment_rows(
     raw_lines: list[str],
     sep: str,
     *,
     quotechar: str = '"',
     escapechar: str | None = None,
     doublequote: bool = True,
-) -> tuple[str | None, list[str]]:
-    """Detect leading comment lines (`#`, `%`, `;`) whose column structure differs from data."""
-    non_empty = [line for line in raw_lines if line.strip()][:SAMPLE_LINES]
+) -> int | None:
+    """Count physical lines before the table, including blanks in a comment preamble.
+
+    A pandas `comment` character also cuts unquoted values, even past the sampled prefix.
+    Only skip the lines we saw.
+    """
+    positions = [i for i, line in enumerate(raw_lines) if line.strip()][:SAMPLE_LINES]
+    non_empty = [raw_lines[i] for i in positions]
     if len(non_empty) < 2:  # noqa: PLR2004
-        return None, raw_lines
-    for char in ("#", "%", ";"):
+        return None
+    for char in _COMMENT_MARKERS:
         if char == sep:
             continue
         leading = 0
@@ -472,16 +478,12 @@ def _detect_comment(
         data_cols = Counter(data_counts).most_common(1)[0][0]
         if data_cols < 2:  # noqa: PLR2004
             continue
-        comment_counts = [
-            len(_parse_csv_rows(line, sep, quotechar=quotechar, escapechar=escapechar, limit=1)[0])
-            for line in non_empty[:leading]
-            if _parse_csv_rows(line, sep, quotechar=quotechar, escapechar=escapechar, limit=1)
-        ]
-        # If `#id,name,val` has the same column count as data, it's a header, not a comment.
-        if any(c != data_cols for c in comment_counts):
-            active = [line for line in raw_lines if not line.lstrip().startswith(char)]
-            return char, active
-    return None, raw_lines
+        # A full-width line like `#id,name,val` can be the header even after a comment.
+        for i, line in enumerate(non_empty[:leading]):
+            if _row_counts([line], sep, quotechar, escapechar, doublequote) == [data_cols]:
+                return positions[i] if i else None
+        return positions[leading]
+    return None
 
 
 def _detect_skiprows(  # noqa: PLR0911
@@ -748,30 +750,37 @@ def detect_csv(
     non_empty = [line for line in raw_lines if line.strip()][:SAMPLE_LINES]
     quotechar, escapechar, doublequote = _detect_quoting(non_empty)
 
-    comment: str | None = None
+    comment_rows = None
     skiprows: int | None = base_skip or None
 
     if excel_sep is not None:
         sep = excel_sep
-        active_lines = raw_lines
     else:
-        # Detect delimiter ignoring `#`/`%` leading comment lines first so metadata doesn't skew it.
-        non_comment = [line for line in non_empty if not line.lstrip().startswith(("#", "%"))]
+        # Try without the possible preamble first. A leading `;` can otherwise win
+        # as a delimiter when the same marker also appears in the data.
+        start = next(
+            (
+                i
+                for i, line in enumerate(non_empty)
+                if not line.lstrip().startswith(_COMMENT_MARKERS)
+            ),
+            0,
+        )
         sep = _detect_delimiter(
-            non_comment or non_empty,
+            non_empty[start:],
             suffix,
             quotechar=quotechar,
             escapechar=escapechar,
             doublequote=doublequote,
         )
-        comment, active_lines = _detect_comment(
+        comment_rows = _detect_comment_rows(
             raw_lines,
             sep,
             quotechar=quotechar,
             escapechar=escapechar,
             doublequote=doublequote,
         )
-        if comment is None:
+        if comment_rows is None:
             sep = _detect_delimiter(
                 non_empty,
                 suffix,
@@ -780,7 +789,11 @@ def detect_csv(
                 doublequote=doublequote,
             )
 
-    if comment is None:
+    if comment_rows is not None:
+        skiprows = comment_rows
+        active_lines = raw_lines[comment_rows:]
+    else:
+        active_lines = raw_lines
         prelim_rows = _parse_csv_rows(
             "\n".join(active_lines[:SAMPLE_LINES]),
             sep,
@@ -825,7 +838,6 @@ def detect_csv(
         decimal=decimal,
         thousands=thousands,
         header=header,
-        comment=comment,
         skiprows=skiprows,
         quotechar=quotechar,
         escapechar=escapechar,
