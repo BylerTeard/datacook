@@ -119,6 +119,20 @@ def _recipe_from_subtree(app: AppController, controller: RecipeController, fake:
     return root, recipes.load(path)
 
 
+def test_recipe_export_confirms_appended_suffix(
+    app: AppController, controller: RecipeController, fake: FakeSession, tmp_path: pathlib.Path
+) -> None:
+    _, recipe = _recipe_from_subtree(app, controller, fake)
+    source = tmp_path / f"source{recipes.SUFFIX}"
+    recipe.save(source)
+    dest = tmp_path / f"copy{recipes.SUFFIX}"
+    dest.write_text("original")
+    controller.ask_save_path = lambda _title, _filters: str(tmp_path / "copy")
+    controller.confirm_overwrite = lambda _path: False
+    assert not controller.export(source)
+    assert dest.read_text() == "original"
+
+
 def test_create_and_apply_recipe_with_undo(
     app: AppController, controller: RecipeController, fake: FakeSession
 ) -> None:
