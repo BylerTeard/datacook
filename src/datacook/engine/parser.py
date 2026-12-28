@@ -16,7 +16,13 @@ final `plt.show()`; the plots themselves are not read back).
 A step's code has `df`, `pd` and `np` only, so imports, constants, functions and other
 statements that define names without a table (`engine.definitions`) are put at the top of the
 code of each custom step that uses them. A block of nothing but such statements is no step,
-unless one of them calls something and no step uses it.
+unless one of them calls something and no step uses it. Constants are also written out where
+that makes a statement an op's (`PATH = "a.csv"`, `pd.read_csv(PATH)`).
+
+Custom code needs a table. So until there is one, each statement is taken by itself, up to the
+first that is custom code on a table made above it in the block; a chain that starts with a
+reader (`pd.read_csv("a.csv").query("x > 1")`) becomes the reader and the rest; and statements
+that only do something (`pd.set_option(...)`) become one custom step after the first table.
 """
 
 import ast
@@ -43,6 +49,12 @@ _LINE_BREAK = re.compile(r"\r\n|\r|\n")
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 _COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 _MUTATING_METHODS = frozenset({"insert", "pop", "update"})
+_TABLE_METHODS = frozenset({
+    "assign", "astype", "convert_dtypes", "drop", "drop_duplicates", "dropna", "fillna",
+    "filter", "head", "melt", "merge", "pipe", "query", "rename", "replace", "reset_index",
+    "sample", "set_index", "sort_index", "sort_values", "tail",
+})  # fmt: skip
+"""DataFrame methods that give a table (`pipe`: as a rule)."""
 
 
 def _split_lines(text: str) -> list[str]:
@@ -293,6 +305,34 @@ def is_table_step(code: str) -> bool:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _Chain:
+    """A chain of calls in two parts."""
+
+    head: tuple[type[Op], Match]
+    rest: str
+
+
+def _with_name(lines: Sequence[str], stmt: ast.stmt, node: ast.expr, name: str) -> str:
+    """The code of `stmt` with `name` in place of its part `node`."""
+    end = stmt.end_lineno or stmt.lineno
+    data = [line.encode() for line in lines[:end]]
+    data[end - 1] = data[end - 1][: stmt.end_col_offset]
+    first, last = node.lineno - 1, (node.end_lineno or node.lineno) - 1
+    tail = data[last][node.end_col_offset :]
+    data[first : last + 1] = [data[first][: node.col_offset] + name.encode() + tail]
+    data[stmt.lineno - 1] = data[stmt.lineno - 1][stmt.col_offset :]
+    return b"\n".join(data[stmt.lineno - 1 :]).decode()
+
+
+def _origin(known: Definitions, stmt: ast.stmt) -> int:
+    """The line that needs a look when `stmt` works on a table that no op reads or makes."""
+    names = names_of([stmt])
+    wanted = names.now | names.later
+    made = (i for i in known.items if i.runs_code and i.names.binds & wanted)
+    return next((item.stmt.lineno for item in made), stmt.lineno)
+
+
 def _defines_only(block: Sequence[ast.stmt], tables: Collection[str]) -> bool:
     known = Definitions(CustomCode.imports)
     for stmt in block:
@@ -410,6 +450,8 @@ def _parse(
     result = ParsedScript()
     bound: dict[str, int] = {name: -1 - i for i, name in enumerate(inputs)}
     known = Definitions(CustomCode.imports)
+    pending: list[ast.stmt] = []
+    """Statements before the first table that only do something."""
 
     def comment_above(lineno: int) -> str | None:
         """`label` if line lineno-1 is `# label` and starts a block (blank line before)."""
@@ -448,50 +490,87 @@ def _parse(
         n = len(known.items)
         for i, stmt in enumerate(block):
             unique = of_table or not known.defines(stmt, bound)
-            known.add(stmt, source(stmt, comments=i > 0), of_table=unique)
+            known.add(stmt, source(stmt, comments=i > 0), of_table=unique, by_op=of_table)
         for item in known.items[n:]:
             item.used = True
 
     def definitions(block: list[ast.stmt]) -> bool:
         """Remember a block that only defines names. False (nothing done): it does more."""
-        n = len(known.items)
+        mark = known.mark()
         for stmt in block:
             if (
                 stmt in own_steps
                 or not known.defines(stmt, bound)
                 or recognise(stmt, bound) is not None
+                or chained(stmt, bound) is not None
             ):
-                del known.items[n:]
+                known.back(mark)
                 return False
             known.add(stmt, source(stmt, comments=True), of_table=False)
         return True
 
-    def custom(block: list[ast.stmt], rest: Sequence[ast.stmt]) -> None:
+    def not_understood(lineno: int) -> ParseError:
+        msg = f"statement not understood, and there is no {VAR!r} to run it on as custom code"
+        return ParseError(msg, lineno)
+
+    def add_step(
+        record: OpRecord,
+        inputs: Sequence[str],
+        output: str,
+        name: str | None,
+        span: tuple[int, int],
+    ) -> None:
+        parents = tuple(bound[v] for v in inputs)
+        result.steps.append(Step(record, parents, output, name, *span))
+        bound[output] = len(result.steps) - 1
+        if pending:  # now there is a table to run them on
+            block = pending[:]
+            pending.clear()
+            needed = known.needed(names_of(block), bound)
+            for names in (names_of(block), *(item.names for item in needed.definitions)):
+                if {output, VAR} & (names.now | names.binds | names.maybe):
+                    raise not_understood(block[0].lineno)  # another value than the table
+            for item in needed.definitions:
+                item.used = True
+            before = [i.source for i in needed.definitions if i.stmt not in block]
+            code = "\n".join([*before, *(source(stmt, comments=True) for stmt in block)])
+            record = OpRecord(CustomCode.id, CustomCode.Params(code=code))
+            end = block[-1].end_lineno or block[-1].lineno
+            add_step(record, [output], output, None, (block[0].lineno, end))
+
+    def custom(block: list[ast.stmt], rest: Sequence[ast.stmt], written: str | None = None) -> None:
+        """A custom step of `block` (with the code `written` instead of the script's lines)."""
         first, last = block[0], block[-1]
         flow = _flow(block, bound)
         needed = known.needed(names_of(block), bound)
+        if needed.lost:
+            names = ", ".join(repr(n) for n in sorted(needed.lost))
+            msg = f"custom code needs a value of {names} that it cannot take from the other steps"
+            raise ParseError(msg, first.lineno)
         flow.reads += [name for name in needed.tables if name not in flow.reads]
         if len(flow.reads) > 1:
             names = ", ".join(repr(n) for n in flow.reads)
             msg = f"cannot import custom code using multiple tables or values ({names})"
             raise ParseError(msg, first.lineno)
         if not flow.reads and VAR not in bound:
-            msg = f"statement not understood, and there is no {VAR!r} to run it on as custom code"
-            raise ParseError(msg, first.lineno)
+            if not bound:
+                raise not_understood(first.lineno)
+            flow.reads.append(max(bound, key=lambda name: bound[name]))  # the latest table
         input_var = flow.reads[0] if flow.reads else VAR
         output = flow.output if flow.reads else VAR
         # the code: the block with the comment lines right above it (but the first one after
         # a blank line, the label) and right after it (up to a blank line)
         start, end = _start(first), last.end_lineno or last.lineno
-        while start > 1 and is_comment(start - 1):
+        while written is None and start > 1 and is_comment(start - 1):
             start -= 1
         label = None
         if start < _start(first) and (start == 1 or not lines[start - 2].strip()):
             label = lines[start - 1].lstrip()[1:].strip() or None
             start += 1
-        while end < len(lines) and is_comment(end + 1):
+        while written is None and end < len(lines) and is_comment(end + 1):
             end += 1
-        code = "\n".join([*needed.code, *lines[start - 1 : end]])
+        own = [written] if written is not None else lines[start - 1 : end]
+        code = "\n".join([*needed.code, *own])
         for item in needed.definitions:
             item.used = True
         if input_var != VAR:
@@ -513,6 +592,46 @@ def _parse(
             bound[table] = bound[output]
 
     def recognise(stmt: ast.stmt, scope: dict[str, int]) -> tuple[type[Op], Match] | None:
+        """The op with the code `stmt`, as it is or with the script's constants written out."""
+        if (found := recognise_as_is(stmt, scope)) is not None:
+            return found
+        written_out = known.with_constants(stmt, scope)
+        try:
+            return recognise_as_is(written_out, scope) if written_out is not None else None
+        except ParseError:
+            return None
+
+    def chained(stmt: ast.stmt, scope: dict[str, int]) -> _Chain | None:
+        """The part a chain starts with, if an op reads that, and the rest.
+
+        `df = pd.read_csv("a.csv").query("x > 1")`: `df = pd.read_csv("a.csv")` and
+        `df = df.query("x > 1")`. Only a rest that gives a table, unless there is none yet.
+        """
+        if not (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(target := stmt.targets[0], ast.Name)
+        ):
+            return None
+        names = names_of([stmt])
+        if target.id in names.now | names.later:
+            return None
+        node = stmt.value
+        while True:
+            match node:
+                case ast.Call(func=ast.Attribute(value=inner, attr=attr)):
+                    if scope and attr not in _TABLE_METHODS:
+                        return None
+                case ast.Subscript(value=inner) | ast.Attribute(value=inner) if not scope:
+                    pass
+                case _:
+                    return None
+            node = inner
+            head = ast.copy_location(ast.Assign([target], node), stmt)
+            if (found := recognise(head, scope)) is not None:
+                return _Chain(found, _with_name(lines, stmt, node, target.id))
+
+    def recognise_as_is(stmt: ast.stmt, scope: dict[str, int]) -> tuple[type[Op], Match] | None:
         # an op rejecting the arguments may just be the wrong op for a call that several
         # ops generate (`df.sort_values(...)`): report the error only if no op matches
         error: ParseError | None = None
@@ -598,6 +717,78 @@ def _parse(
             return True
         return len(block) == 1 and first == "plt.show()"
 
+    def alone(block: list[ast.stmt]) -> int:
+        """How many statements at the start of `block` are taken one by one (`take`).
+
+        Without a table: all but custom code on a table made by the ones before. Else those
+        that read files, if the rest does not work on the tables there were.
+        """
+        mark = known.mark()
+        scope = dict(bound)
+        count, reads_file = 0, False
+        for stmt in block:
+            output = None
+            if (alias := _alias(stmt, scope)) is not None:
+                if bound:
+                    break
+                output = alias[0]
+            elif (found := recognise(stmt, scope)) is not None:
+                if bound and found[1].inputs:
+                    break
+                output, reads_file = found[1].output, True
+            elif (chain := chained(stmt, scope)) is not None:
+                output, reads_file = chain.head[1].output, True
+            elif stmt in own_steps or not known.defines(stmt, scope):
+                if scope:
+                    break
+                if known.needed(names_of([stmt]), scope).unknown:
+                    raise not_understood(_origin(known, stmt))
+            known.add(stmt, "", of_table=output is not None, by_op=output is not None)
+            if output is not None:
+                scope[output] = 0
+            count += 1
+        known.back(mark)
+        if bound:
+            names = names_of(block[count:])
+            if not reads_file or (names.now | names.later | names.binds) & set(bound):
+                return 0
+        return count
+
+    def take(stmt: ast.stmt, rest: Sequence[ast.stmt]) -> None:
+        """Make steps of one statement at the start of a block, or keep it for later ones."""
+        label = comment_above(stmt.lineno)
+        span = (stmt.lineno, stmt.end_lineno or stmt.lineno)
+        if (alias := _alias(stmt, bound)) is not None:
+            remember([stmt], of_table=True)
+            bound[alias[0]] = bound[alias[1]]
+        elif (match := recognise(stmt, bound)) is not None:
+            op, found = match
+            remember([stmt], of_table=True)
+            add_step(
+                OpRecord(op.id, found.params),
+                found.inputs,
+                found.output,
+                step_name(label, op),
+                span,
+            )
+        elif (chain := chained(stmt, bound)) is not None:
+            op, found = chain.head
+            name = step_name(label, op)
+            add_step(OpRecord(op.id, found.params), found.inputs, found.output, name, span)
+            tail = ast.increment_lineno(ast.parse(chain.rest).body[0], stmt.lineno - 1)
+            if (match := recognise(tail, bound)) is not None:
+                op, found = match
+                add_step(OpRecord(op.id, found.params), found.inputs, found.output, None, span)
+                remember([stmt], of_table=True)
+            else:
+                custom([tail], rest, chain.rest)
+        elif stmt not in own_steps and known.defines(stmt, bound):
+            known.add(stmt, source(stmt, comments=True), of_table=False)
+        else:
+            known.add(stmt, source(stmt, comments=True), of_table=False)
+            pending.append(stmt)
+            known.items[-1].used = True
+
     def process(block: list[ast.stmt], rest: Sequence[ast.stmt]) -> None:
         if is_plot(block):
             return
@@ -606,19 +797,18 @@ def _parse(
         if len(block) > 1 and (block_match := recognise_block(block, bound)) is not None:
             op, found = block_match
             first, last = block[0], block[-1]
-            step = Step(
-                OpRecord(op.id, found.params),
-                tuple(bound[v] for v in found.inputs),
-                found.output,
-                step_name(comment_above(first.lineno), op),
-                first.lineno,
-                last.end_lineno or last.lineno,
-            )
-            result.steps.append(step)
+            name = step_name(comment_above(first.lineno), op)
+            span = (first.lineno, last.end_lineno or last.lineno)
             remember(block, of_table=True)
-            bound[found.output] = len(result.steps) - 1
+            add_step(OpRecord(op.id, found.params), found.inputs, found.output, name, span)
             return
         if definitions(block):
+            return
+        if n := alone(block):
+            for i, stmt in enumerate(block[:n], 1):
+                take(stmt, [*block[i:], *rest])
+            if n < len(block):
+                process(block[n:], rest)
             return
         # dry run: are all statements aliases or recognised ops?
         scope = dict(bound)
@@ -647,16 +837,9 @@ def _parse(
                 bound[alias[0]] = bound[alias[1]]
                 continue
             op, found = match
-            step = Step(
-                OpRecord(op.id, found.params),
-                tuple(bound[v] for v in found.inputs),
-                found.output,
-                step_name(comment_above(stmt.lineno), op),
-                stmt.lineno,
-                stmt.end_lineno or stmt.lineno,
-            )
-            result.steps.append(step)
-            bound[found.output] = len(result.steps) - 1
+            name = step_name(comment_above(stmt.lineno), op)
+            span = (stmt.lineno, stmt.end_lineno or stmt.lineno)
+            add_step(OpRecord(op.id, found.params), found.inputs, found.output, name, span)
 
     body = module.body
     # blocks: separated by blank lines (codegen writes one step per block)
@@ -674,6 +857,9 @@ def _parse(
     if block:
         process(block, ())
     result.variables = {k: v for k, v in bound.items() if v >= 0}
-    if not result.steps and (found := next((i for i in known.items if not i.is_import), None)):
-        raise ParseError("no statement that reads or makes a table", found.stmt.lineno)
+    if not result.steps:
+        items = [item.stmt for item in known.items if item.runs_code]
+        items += [item.stmt for item in known.items if not item.is_import]
+        if stmts := (pending or items):
+            raise not_understood(stmts[0].lineno)
     return result, frozenset(item.stmt for item in known.unused())

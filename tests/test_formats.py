@@ -500,7 +500,7 @@ def test_reader_validation_and_compression_matching(
         'df = pd.read_csv("x.csv", dtype_backend="pyarrow").rename(columns=str)\n'
     )
     parsed = parser.parse(code, session.registry)
-    assert parsed.records[1].op_id == "custom_code"
+    assert [r.op_id for r in parsed.records] == ["read_csv", "read_csv", "custom_code"]
 
 
 def test_zero_still_means_none_for_skiprows_and_indent() -> None:

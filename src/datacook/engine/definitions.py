@@ -21,6 +21,15 @@ if TYPE_CHECKING:
 _BUILTINS = frozenset(dir(builtins))
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _IMPORTS = (ast.Import, ast.ImportFrom)
+_CHANGING_METHODS = frozenset({
+    "add", "append", "appendleft", "clear", "difference_update", "discard", "extend",
+    "extendleft", "insert", "intersection_update", "pop", "popitem", "popleft", "remove",
+    "reverse", "rotate", "setdefault", "sort", "symmetric_difference_update", "update",
+})  # fmt: skip
+"""Methods of lists, dicts, sets and deques that change them."""
+_CHANGING_FUNCTIONS = frozenset({"delattr", "next", "setattr"})
+_SHOWING = (_BUILTINS | {"display"}) - _CHANGING_FUNCTIONS
+"""Functions that leave their arguments as they are."""
 
 
 @dataclass(slots=True)
@@ -36,18 +45,29 @@ class Names:
     later: set[str] = field(default_factory=set)
     """Loaded by functions they define, when those are called."""
     changes: set[str] = field(default_factory=set)
-    """Names of objects changed in place, or perhaps (`x[...] = 1`, `x.append(1)`)."""
+    """Names of objects changed in place (`x[...] = 1`, `x.append(1)`)."""
+    passed: set[str] = field(default_factory=set)
+    """Names of objects perhaps changed by a call without a result (`random.shuffle(x)`)."""
     star: bool = False
     """`from module import *`"""
 
 
 def names_of(stmts: Iterable[ast.AST]) -> Names:
-    visitor = _Visitor(Names())
+    visitor = _Visitor(found := Names())
+    called: set[str] = set()
     for stmt in stmts:
         visitor.visit(stmt)
-    found = visitor.names
-    found.later -= found.binds
+        if _calls(stmt):  # perhaps such a function, before a later statement binds the name
+            called |= found.later - found.binds
+    found.later = (found.later - found.binds) | called
     return found
+
+
+def _calls(stmt: ast.AST) -> bool:
+    """Whether running `stmt` calls something."""
+    return not isinstance(stmt, (*_IMPORTS, *_FUNCTIONS, ast.ClassDef)) and any(
+        isinstance(node, ast.Call) for node in ast.walk(stmt)
+    )
 
 
 def _root(node: ast.expr) -> str | None:
@@ -140,13 +160,29 @@ class _Visitor(ast.NodeVisitor):
 
     def visit_Expr(self, node: ast.Expr) -> None:
         self.visit(node.value)
-        call = node.value
-        if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute):
-            changed = [call.func, *call.args]  # `x.append(1)`, `random.shuffle(x)`
-            self.names.changes.update(r for e in changed if (r := _root(e)) is not None)
+        match node.value:
+            case ast.Call(func=ast.Name(id=name)) if name in _SHOWING:
+                pass
+            case ast.Call(func=func, args=args, keywords=keywords):
+                roots = map(_root, [func, *args, *(kw.value for kw in keywords)])
+                self.names.passed.update(root for root in roots if root is not None)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        self.generic_visit(node)
+        match node:
+            case ast.Call(func=ast.Attribute(value=changed, attr=attr)):
+                changes = attr in _CHANGING_METHODS
+            case ast.Call(func=ast.Name(id=name), args=[changed, *_]):
+                changes = name in _CHANGING_FUNCTIONS
+            case _:
+                return
+        if changes and (root := _root(changed)) is not None:
+            self.names.changes.add(root)
 
     def visit_For(self, node: ast.For | ast.AsyncFor) -> None:
-        self._all([node.iter, node.target, *node.body, *node.orelse])
+        self.visit(node.iter)
+        self._branches([node.target, *node.body], sure=False)  # perhaps there is nothing in it
+        self._branches(node.orelse, sure=False)
 
     visit_AsyncFor = visit_For
 
@@ -256,6 +292,12 @@ class Definition:
     """It reads or makes a table, so no other step can repeat it."""
     used: bool = False
     """A step has it in its code."""
+    by_op: bool = False
+    """An op's code, which does not change the values it gets."""
+    objects: dict[str, int] = field(default_factory=dict)
+    """A number for the object behind each name it binds (`a = b`: the same one)."""
+    changed: set[int] = field(default_factory=set)
+    """The numbers of the objects it changes."""
 
     @property
     def is_import(self) -> bool:
@@ -264,9 +306,7 @@ class Definition:
     @property
     def runs_code(self) -> bool:
         """Whether it calls something, which may do more than define a name."""
-        return not isinstance(self.stmt, (*_IMPORTS, *_FUNCTIONS, ast.ClassDef)) and any(
-            isinstance(node, ast.Call) for node in ast.walk(self.stmt)
-        )
+        return _calls(self.stmt)
 
 
 @dataclass(slots=True)
@@ -278,6 +318,11 @@ class Needed:
     """Tables that functions among them read."""
     of_table: bool = False
     """It also needs a value taken from a table."""
+    unknown: bool = False
+    """It also needs a name that nothing defines."""
+    lost: set[str] = field(default_factory=set)
+    """Names whose value no other step can have: they are tables now, or a step with a table
+    changed them (`df["n"] = numbers.pop()`)."""
 
     @property
     def code(self) -> list[str]:
@@ -305,19 +350,42 @@ class Definitions:
 
     def __init__(self, given: Collection[str]) -> None:
         self.items: list[Definition] = []
+        self._objects: dict[str, int] = {}
         self._given = given
         """Imports that all code has without asking."""
 
-    def add(self, stmt: ast.stmt, source: str, *, of_table: bool) -> None:
+    def add(self, stmt: ast.stmt, source: str, *, of_table: bool, by_op: bool = False) -> None:
         if not isinstance(stmt, _IMPORTS):
-            self.items.append(Definition(stmt, names_of([stmt]), source, of_table))
+            self._append(Definition(stmt, names_of([stmt]), source, of_table, by_op=by_op))
             return
         if isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__":
             return  # annotations are lazy since Python 3.14
         for alias in stmt.names:
             single = copy.copy(stmt)
             single.names = [alias]
-            self.items.append(Definition(single, names_of([single]), ast.unparse(single), of_table))
+            self._append(Definition(single, names_of([single]), ast.unparse(single), of_table))
+
+    def mark(self) -> tuple[int, dict[str, int]]:
+        """The state to go `back` to."""
+        return len(self.items), dict(self._objects)
+
+    def back(self, mark: tuple[int, dict[str, int]]) -> None:
+        """Forget the statements since `mark`."""
+        n, self._objects = mark
+        del self.items[n:]
+
+    def _append(self, item: Definition) -> None:
+        changes = item.names.changes | (set() if item.of_table else item.names.passed)
+        item.changed = {self._objects[n] for n in changes if n in self._objects}
+        match item.stmt:
+            case ast.Assign(value=ast.Name(id=other)) if other in self._objects:
+                same = self._objects[other]
+            case _:
+                same = None
+        for name in item.names.binds | item.names.maybe:
+            number = same if same is not None else len(self.items) + 1
+            item.objects[name] = self._objects[name] = number
+        self.items.append(item)
 
     def unused(self) -> list[Definition]:
         """Those that call something, and neither a step nor another one of them has it."""
@@ -343,11 +411,11 @@ class Definitions:
         """
         end = len(self.items) if before is None else before
         wanted = names.now | names.later if calls else names.now
+        perhaps = names.binds | names.maybe
         todo = [(name, end) for name in sorted(wanted)]
         seen: set[tuple[str, int]] = set()
         found: set[int] = set()
         result = Needed()
-        unknown = False
         while todo:
             name, stop = entry = todo.pop()
             if entry in seen:
@@ -356,20 +424,29 @@ class Definitions:
             if name in tables:
                 if stop == end:
                     result.tables.append(name)
+                elif self._definitions_of(name, stop)[1]:
+                    result.lost.add(name)
                 continue
             known, indexes = self._definitions_of(name, stop)
-            unknown |= not known and name not in _BUILTINS and name not in ("pd", "np")
+            result.unknown |= not known and name not in _BUILTINS | {"pd", "np"} | perhaps
             for i in indexes:
                 item = self.items[i]
-                if item.of_table or item.names.binds & set(tables):
+                binds = item.names.binds
+                if not isinstance(item.stmt, (*_FUNCTIONS, ast.ClassDef)):
+                    binds = binds | item.names.maybe
+                if item.of_table or binds & set(tables):
                     result.of_table = True
+                    if name not in item.names.binds | item.names.maybe:
+                        result.lost.add(name)
                     break
                 if i not in found:
                     found.add(i)
+                    perhaps |= item.names.maybe
                     todo += [(n, i) for n in item.names.now]
                     todo += [(n, end) for n in item.names.later]
-        if unknown:
-            found |= {i for i, item in enumerate(self.items) if item.names.star}
+        if result.unknown and (stars := {i for i, t in enumerate(self.items) if t.names.star}):
+            found |= stars
+            result.unknown = False
         result.definitions = [self.items[i] for i in sorted(found)]
         result.tables = sorted({*result.tables} - (names.now | names.later))
         return result
@@ -377,7 +454,6 @@ class Definitions:
     def _definitions_of(self, name: str, stop: int) -> tuple[bool, list[int]]:
         """Whether `name` is known before statement `stop`, and what makes its value."""
         indexes: list[int] = []
-        changes: list[int] = []
         for i in reversed(range(stop)):
             item = self.items[i]
             if name in item.names.binds | item.names.maybe:
@@ -386,17 +462,19 @@ class Definitions:
                 indexes.append(i)
                 if name in item.names.binds:
                     break
-            elif name in item.names.changes:
-                changes.append(i)
         if not indexes:
             return False, []
         if self.items[indexes[0]].is_import:  # `np.random.seed(1)` does not change `np`
             once = {self.items[i].source: i for i in indexes if self.items[i].is_import}
             return True, list(once.values())
+        thing = self.items[indexes[0]].objects[name]
+        changes = [i for i in range(stop) if thing in self.items[i].changed]
         return True, sorted({*indexes, *changes}, reverse=True)
 
     def defines(self, stmt: ast.stmt, tables: Collection[str]) -> bool:
         """Whether `stmt` only defines names for later code, without a table."""
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+            return True  # a docstring
         if isinstance(stmt, (*_IMPORTS, *_FUNCTIONS, ast.ClassDef)):
             return not names_of([stmt]).binds & set(tables)
         names = names_of([stmt])
@@ -408,9 +486,79 @@ class Definitions:
         bound = names.binds | names.maybe
         if bound:
             return not bound & set(tables)
-        return any(self._is_value(name) for name in names.changes)
+        return any(self._is_value(name) for name in names.changes | names.passed)
 
     def _is_value(self, name: str) -> bool:
         """Whether an earlier statement made `name`, other than an import."""
         _known, indexes = self._definitions_of(name, len(self.items))
         return bool(indexes) and not self.items[indexes[0]].is_import
+
+    def constant(self, name: str) -> ast.expr | None:
+        """The literal that `name` stands for (`PATH = "a.csv"`), if nothing can have changed it."""
+        _known, indexes = self._definitions_of(name, len(self.items))
+        if len(indexes) != 1:
+            return None
+        stmt = self.items[indexes[0]].stmt
+        if not (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
+            return None
+        try:
+            value = ast.literal_eval(stmt.value)
+        except ValueError:
+            return None
+        if isinstance(value, (list, dict, set)) and any(
+            name in item.names.now | item.names.later and not item.by_op
+            for item in self.items[indexes[0] + 1 :]
+        ):
+            return None  # e.g. `other = names`, `extend(names)`
+        return stmt.value
+
+    def with_constants(self, stmt: ast.stmt, tables: Collection[str]) -> ast.stmt | None:
+        """`stmt` with the constants it uses written out. None: it uses none."""
+        nested = {n.arg for n in ast.walk(stmt) if isinstance(n, ast.arg)} | {
+            n.id
+            for n in ast.walk(stmt)
+            if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load)
+        }
+        names = names_of([stmt])
+        values = {
+            name: value
+            for name in (names.now | names.later) - set(tables) - nested
+            if (value := self.constant(name)) is not None
+        }
+        return _WriteOut(values).visit(copy.deepcopy(stmt)) if values else None
+
+
+class _WriteOut(ast.NodeTransformer):
+    """Puts literals in place of names, also into f-strings and texts put together with `+`."""
+
+    def __init__(self, values: dict[str, ast.expr]) -> None:
+        self.values = values
+
+    def visit_Name(self, node: ast.Name) -> ast.expr:
+        value = self.values.get(node.id)
+        return node if value is None else ast.copy_location(copy.deepcopy(value), node)
+
+    def visit_JoinedStr(self, node: ast.JoinedStr) -> ast.expr:
+        parts: list[str] = []
+        for value in node.values:
+            match self.visit(value):
+                case ast.Constant(value=str() as text):
+                    parts.append(text)
+                case ast.FormattedValue(
+                    value=ast.Constant(value=str() | int() as item), conversion=-1, format_spec=None
+                ):
+                    parts.append(str(item))
+                case _:
+                    return node
+        return ast.copy_location(ast.Constant("".join(parts)), node)
+
+    def visit_BinOp(self, node: ast.BinOp) -> ast.expr:
+        self.generic_visit(node)
+        match node:
+            case ast.BinOp(ast.Constant(str() as left), ast.Add(), ast.Constant(str() as right)):
+                return ast.copy_location(ast.Constant(left + right), node)
+        return node

@@ -606,6 +606,29 @@ def _import_like_python(text: str) -> list[OpRecord]:
             'import numpy as numpy_\ndf["b"] = numpy_.pi',
         ),
         ("n = 0\nif True:\n    n = 1", 'df["b"] = n', 'n = 0\nif True:\n    n = 1\ndf["b"] = n'),
+        # perhaps the loop does not run
+        (
+            "n = 10\nfor i in []:\n    n = i",
+            'df["b"] = n',
+            'n = 10\nfor i in []:\n    n = i\ndf["b"] = n',
+        ),
+        # bound by the step itself, but only after a function has read it
+        (
+            "k = 3",
+            "def f(v):\n    return v * k\ndf['b'] = f(df['a'])\nk = 5",
+            "k = 3\ndef f(v):\n    return v * k\ndf['b'] = f(df['a'])\nk = 5",
+        ),
+        # changed by calls
+        (
+            "xs = [1, 2, 3]\nlast = xs.pop()",
+            'df["b"] = len(xs)',
+            'xs = [1, 2, 3]\nlast = xs.pop()\ndf["b"] = len(xs)',
+        ),
+        (
+            "def more(v):\n    v.append(1)\n\nxs = []\n\nmore(xs)",
+            'df["b"] = len(xs)',
+            'def more(v):\n    v.append(1)\nxs = []\nmore(xs)\ndf["b"] = len(xs)',
+        ),
         # nothing the step uses
         (
             "import re\nrate = 2",
@@ -645,6 +668,27 @@ def test_import_keeps_definitions_before_the_first_table_and_of_other_steps() ->
     assert records[2].params.model_dump()["code"].startswith("import re\nk = 3\ndf['d']")
 
 
+def test_import_follows_a_changed_list_with_two_names() -> None:
+    text = "xs = [1]\nys = xs\n\nxs.append(2)\nxs = [10]\ndf['b'] = len(xs)\n\ndf['c'] = len(ys)\n"
+    *_, last = _import_like_python(READ + text)
+    text = "xs = [1]\nys = xs\nxs.append(2)\ndf['c'] = len(ys)"
+    assert last == code.CustomCode.record(code=text)
+    # a call that may change its argument, but has the table: the list can still be used
+    _import_like_python(f"{READ}xs = [1, 2, 3]\n\ndf.insert(0, 'z', xs)\n\ndf['c'] = xs\n")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"df = 10\nk = df + 1\n\n{READ}df['b'] = k",  # was a number before it was the table
+        f"{READ}k = [1, 2]\n\ndf['b'] = k.pop()\n\ndf['c'] = len(k)",
+    ],
+)
+def test_import_refuses_values_that_later_steps_cannot_have(session: Session, text: str) -> None:
+    with pytest.raises(parser.ParseError, match="custom code needs a value of"):
+        parser.parse(f"import pandas as pd\n\n{text}\n", session.registry)
+
+
 def test_values_of_a_table_are_not_repeated_in_later_steps(session: Session) -> None:
     """Computed again in the later step they could be other values."""
     text = "total = 0\n\ntotal = df['a'].sum()\n\ndf['c'] = total"
@@ -669,3 +713,78 @@ def test_custom_code_without_a_table_comes_back(session: Session, text: str) -> 
     with Session() as other:
         nodes = other.import_script(session.code())
         assert [n.record for n in nodes] == [n.record for n in session.nodes()]
+
+
+READ_FILE = 'df = pd.read_csv("a.csv")\n'
+
+
+@pytest.mark.parametrize(
+    ("text", "ops"),
+    [
+        (f'{READ_FILE}df["y"] = df["x"] * 2', ["read_csv", "custom_code"]),
+        (f'{READ_FILE}df = df.head(5)\ndf["y"] = df["x"]', ["read_csv", "head", "custom_code"]),
+        ('PATH = "a.csv"\ndf = pd.read_csv(PATH)', ["read_csv"]),
+        ('D = "."\nN = "a"\ndf = pd.read_csv(f"{D}/{N}" + ".csv")', ["read_csv"]),
+        (f'n = 1\ncols = ["x"]\n\n{READ_FILE}\ndf = df[cols].head(n)', ["read_csv", "custom_code"]),
+        (f'n = 1\ncols = ["x"]\n\n{READ_FILE}\ndf = df[cols]', ["read_csv", "select_columns"]),
+        (f'pd.set_option("display.max_rows", 60)\n\n{READ_FILE}', ["read_csv", "custom_code"]),
+        (f"def double(v):\n    return v * 2\n\n{READ_FILE}", ["read_csv"]),
+        ('df = pd.read_csv("a.csv").query("x > 1")', ["read_csv", "filter_rows"]),
+        (
+            'df = (\n    pd.read_csv("a.csv")  # é\n    .assign(ä=lambda d: d.x)\n)\ndf["b"] = 1',
+            ["read_csv", "custom_code", "custom_code"],
+        ),
+        ('df = pd.read_csv("a.csv")[["x"]].groupby("x").size().reset_index()', None),
+        (f'{READ_FILE}df = df.head(2).loc[:, ["x"]]', ["read_csv", "custom_code"]),
+        (f'{READ_FILE}b = df.head(2).loc[:, ["x"]]\ndf = b.head(1)', None),
+        # a second table
+        (
+            f'{READ_FILE}\nb = pd.read_csv("a.csv")\nb["q"] = 5\n\ndf = df.merge(b, on=["x"])',
+            ["read_csv", "read_csv", "custom_code", "merge"],
+        ),
+        (
+            f'{READ_FILE}\nb = pd.read_csv("a.csv").assign(q=5)\n\ndf = df.merge(b, on=["x"])',
+            ["read_csv", "read_csv", "custom_code", "merge"],
+        ),
+        (
+            (
+                f'{READ_FILE}\nb = pd.read_csv("a.csv").groupby("x", as_index=False).size()\n\n'
+                'df = df.merge(b, on=["x"])'
+            ),
+            ["read_csv", "custom_code"],
+        ),
+    ],
+)
+def test_import_of_code_around_the_first_read(
+    text: str, ops: list[str] | None, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refused: something before the first read, right below it or chained to it."""
+    monkeypatch.chdir(tmp_path)
+    pd.DataFrame({"x": [1, 2, 3]}).to_csv("a.csv", index=False)
+    records = _import_like_python(f'"""My analysis."""\nimport pandas as pd\n\n{text}\n')
+    assert ops is None or [r.op_id for r in records] == ops
+
+
+@pytest.mark.parametrize(
+    ("text", "line"),
+    [
+        ('df["y"] = 1\n\ndf = pd.read_csv("a.csv")', 3),
+        ("k = 1\ndf = load()\n\ndf['y'] = 1", 4),
+        ('PATH = "a.csv"\ndf = pd.DataFrame({"x": range(3)})\ndf["y"] = 1', 4),
+        ("def load():\n    return 1", 3),
+        ('df = print("start")\n\ndf = pd.read_csv("a.csv")', 3),  # not a step on the table
+        ('df = 5\nprint(df)\n\ndf = pd.read_csv("a.csv")', 4),
+    ],
+)
+def test_import_names_the_line_it_does_not_understand(
+    session: Session, text: str, line: int
+) -> None:
+    with pytest.raises(parser.ParseError, match="no 'df'") as info:
+        parser.parse(f"import pandas as pd\n\n{text}\n", session.registry)
+    assert info.value.lineno == line
+
+
+def test_changed_constants_are_not_written_out(session: Session) -> None:
+    text = "cols = []\n\nother = cols\nother.append('b')\n\ncols.append('a')\n\ndf = df[other]"
+    nodes = session.import_script(READ + text)
+    assert list(session.materialize(nodes[-1].id).columns) == ["b", "a"]
