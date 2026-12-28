@@ -37,7 +37,7 @@ lazy import tokenize
 
 from datacook.i18n import _
 lazy import datacook
-lazy from datacook.engine import node as node_mod, trust
+lazy from datacook.engine import files, node as node_mod, trust
 lazy from datacook.engine.formats import FormatRegistry
 lazy from datacook.engine.ops import OpRecord, dates, default_ops, expressions, groups, rows
 lazy from datacook.engine.ops.base import column_refs, string_values
@@ -157,7 +157,7 @@ class Recipe:
         return json.dumps(self.to_dict(), indent=2, ensure_ascii=False)
 
     def save(self, path: str | pathlib.Path) -> None:
-        pathlib.Path(path).write_text(self.dumps() + "\n", encoding="utf-8")
+        files.write_text(path, self.dumps() + "\n", errors="backslashreplace")
 
 
 def from_dict(data: Any, registry: Registry[type[Op]] | None = None) -> Recipe:

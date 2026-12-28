@@ -171,6 +171,24 @@ def test_open_invalid_project_reports_error(
     assert len(real_app.session) == 0
 
 
+def test_failed_save_reports_error(
+    real_app: AppController, ctl: ProjectController, tmp_path: pathlib.Path
+) -> None:
+    """Also errors that are no `OSError`: Python refuses to write such a long number as text."""
+    path = tmp_path / "project.datacook"
+    real_app.commands.add_node(sources.InlineData.record(data={"a": [1]}))
+    assert ctl.save_as(path)
+    old = path.read_bytes()
+    real_app.commands.add_node(sources.InlineData.record(data={"a": [10**5000]}))
+    messages = []
+    real_app.message_posted.connect(messages.append)
+    assert not ctl.save()
+    assert [m.level for m in messages] == ["error"]
+    assert "project.datacook" in messages[0].text
+    assert path.read_bytes() == old
+    assert ctl.dirty
+
+
 @pytest.mark.parametrize(
     "text",
     [

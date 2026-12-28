@@ -10,6 +10,7 @@ import platformdirs
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from datacook.app.agentconfig import AgentEnvPolicy, CustomAgent
+from datacook.engine import files
 
 
 if TYPE_CHECKING:
@@ -143,7 +144,7 @@ class AppSettings(BaseModel):
     def save(self, path: pathlib.Path | None = None) -> None:
         path = path or default_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(self.model_dump_json(indent=2), encoding="utf-8")
+        files.write_text(path, self.model_dump_json(indent=2))
 
 
 def _backup(path: pathlib.Path, raw: bytes) -> None:

@@ -65,7 +65,19 @@ def _in_place(target: pathlib.Path) -> bool:
     return info.st_nlink > 1 or info.st_uid != uid
 
 
-def write_text(path: str | pathlib.Path, text: str) -> None:
-    """Write `text` as UTF-8 through `replacing()`."""
-    with replacing(path) as temporary:
-        temporary.write_text(text, encoding="utf-8")
+def write_text(path: str | pathlib.Path, text: str, *, errors: str = "strict") -> None:
+    """Write `text` as UTF-8 through `replacing()`, on the disk before the old file goes.
+
+    `errors="backslashreplace"` is for JSON: a lone surrogate (Python's stand-in for a byte
+    of a file name that is not valid UTF-8) is written as a JSON escape, which readers turn
+    back into it.
+    """
+    path = pathlib.Path(path)
+    with (
+        replacing(path) as temporary,
+        temporary.open("w", encoding="utf-8", errors=errors) as file,
+    ):
+        file.write(text)
+        if temporary != path:  # else e.g. a device or a pipe, which cannot be synced
+            file.flush()
+            os.fsync(file.fileno())
