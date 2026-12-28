@@ -198,6 +198,39 @@ def test_detect_csv_full_width_comment_lines(
     assert detect_csv(path).skiprows == skiprows
 
 
+@pytest.mark.parametrize(
+    ("text", "skiprows", "columns", "rows"),
+    [
+        ("name,qty\n1,A,3\n2,B,4\n3,C,5\n", None, ["name", "qty"], 3),
+        ("Report\nname,qty\n1,A,3\n2,B,4\n", 1, ["name", "qty"], 2),
+        ("x\na,5\nb,6\n", None, ["x"], 2),
+        ("id,at\n2026-01-01 10:00:00,1,x\n2026-01-02 10:00:00,2,y\n", None, ["id", "at"], 2),
+        # titles
+        ("Report,2024Q1\nregion,units,rev\nN,1,2\nS,3,4\n", 1, ["region", "units", "rev"], 2),
+        ("Report,Sales\nregion,2023,2024\nN,1,2\nS,3,4\n", 1, ["region", "2023", "2024"], 2),
+        ("Report,Sales\n\n1,2,3\n4,5,6\n", 2, ["0", "1", "2"], 2),
+        ("Author,Bob\nTeam,Blue\n1,2,3\n4,5,6\n7,8,9\n", 2, ["0", "1", "2"], 3),
+        ("Report\n1,2\n4,5\n", 1, ["0", "1"], 2),
+    ],
+)
+def test_detect_csv_header_with_one_name_less_than_the_data(
+    tmp_path: pathlib.Path, text: str, skiprows: int | None, columns: list[str], rows: int
+) -> None:
+    path = tmp_path / "data.csv"
+    path.write_text(text, encoding="utf-8")
+    params = detected_params(detect_csv(path))
+    assert params["skiprows"] == skiprows
+    assert params["parse_dates"] is None
+    df = sources.ReadCsv.apply(sources.ReadCsv.Params(path=str(path), **params))
+    assert (list(df.columns), len(df)) == (columns, rows)
+
+
+def test_detect_csv_timestamps_right_of_an_unnamed_index(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "data.csv"
+    path.write_text("n,at\n1,A,2026-01-01 10:00:00\n2,B,2026-01-02 10:00:00\n", encoding="utf-8")
+    assert detect_csv(path).timestamp_columns == ("at",)
+
+
 def test_detect_csv_whitespace_and_skipinitialspace(tmp_path: pathlib.Path) -> None:
     ws = tmp_path / "aligned.txt"
     ws.write_text("x    y    z\n1    2    3\n4    5    6\n", encoding="utf-8")
@@ -439,6 +472,33 @@ def test_detect_excel_sheets_preamble_and_headerless(tmp_path: pathlib.Path) -> 
     d_xls = detect_excel(fake_xls)
     assert d_xls.engine == "openpyxl"
     assert d_xls.sheet_names == ("Report", "RawNumbers")
+
+
+@pytest.mark.parametrize(
+    ("top", "skiprows"),
+    [
+        ([["id", "name"]], None),
+        ([["Report"], ["id", "name"]], 1),
+        ([["Report", "2024Q1"], ["id", "name", "price", "code"]], 1),
+        ([["Report", "Sales"], ["id", 2023, 2024, 2025]], 1),
+    ],
+)
+def test_detect_excel_header_with_blank_cells(
+    tmp_path: pathlib.Path, top: list[list[object]], skiprows: int | None
+) -> None:
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    for row in (*top, [1, "x", 2.5, "p"], [2, "y", 3.5, "q"], [3, "z", 4.5, "r"]):
+        ws.append(row)
+    path = tmp_path / "book.xlsx"
+    wb.save(path)
+    detected = detect_excel(path)
+    assert (detected.skiprows, detected.header) == (skiprows, 0)
+    df = pd.read_excel(path, skiprows=detected.skiprows)
+    assert (df.columns[0], len(df)) == ("id", 3)
 
 
 # --- Parquet, Feather, SQLite probing ----------------------------------------------------

@@ -528,6 +528,7 @@ def _detect_skiprows(  # noqa: PLR0911
     if len(raw_lines) < 3 or sep == r"\s+":  # noqa: PLR2004
         return None
     line_cols: list[tuple[int, int]] = []  # (physical_line_index, col_count)
+    cells: dict[int, list[str]] = {}
     for idx, line in enumerate(raw_lines[:SAMPLE_LINES]):
         if not line.strip():
             continue
@@ -541,6 +542,7 @@ def _detect_skiprows(  # noqa: PLR0911
         )
         if parsed:
             line_cols.append((idx, len(parsed[0])))
+            cells[idx] = parsed[0]
     if len(line_cols) < 3:  # noqa: PLR2004
         return None
     counts = [c for _idx, c in line_cols]
@@ -564,6 +566,16 @@ def _detect_skiprows(  # noqa: PLR0911
             line = raw_lines[phys_idx]
             if line.count(quotechar) % 2 == 1:
                 return None
+        # A header line of its own width: pandas takes the unnamed first column as the index.
+        header_idx, width = preamble[-1]
+        if (
+            width == mode_cols - 1
+            and table[0][0] == header_idx + 1
+            and all(c < width for _idx, c in preamble[:-1])
+            and all(cell.strip() for cell in cells[header_idx])
+            and _is_narrow_header(cells[header_idx], [cells[idx] for idx, _c in table])
+        ):
+            return header_idx or None
         return table[0][0]
     return None
 
@@ -740,6 +752,45 @@ def _is_data_like_cell(cell: str) -> bool:
     return bool(_NUMERIC_RE.match(val) or _ISO_DATE_RE.match(val) or val.lower() in _BOOL_VALUES)
 
 
+def _cell_kind(cell: Any) -> str | None:
+    """`"year"`, `"number"`, `"bool"` or `"date"` of a data-like cell, else None."""
+    if not _cell_is_data_value(cell):
+        return None
+    text = str(cell).strip()
+    if text.lower() in _BOOL_VALUES:
+        return "bool"
+    if not isinstance(cell, (int, float)) and not _NUMERIC_RE.match(text):
+        return "date"
+    return "year" if re.fullmatch(r"(?:19|20)\d\d", text) else "number"
+
+
+def _is_narrow_header(header: list[Any], rows: list[list[Any]]) -> bool:
+    """Whether a line with fewer cells than the `rows` right below it holds their names.
+
+    Else it is a title or metadata line. The names are unique and no values, and the first
+    row is data: it has a number, a date or true / false in a column that goes on like that
+    (not so the years or months of a header row above other values). One name alone counts
+    only if the first row would be taken for the header otherwise.
+    """
+    names = [str(v).strip() for v in header if not _cell_is_empty(v)]
+    first, *others = rows
+    if (
+        not names
+        or len(set(names)) < len(names)
+        or any(_cell_is_data_value(v) for v in header)
+        or (len(names) == 1 and all(_cell_is_data_value(v) for v in first))
+    ):
+        return False
+    for i, cell in enumerate(first):
+        if (kind := _cell_kind(cell)) is None:
+            continue
+        below = next((row[i] for row in others if i < len(row) and not _cell_is_empty(row[i])), "")
+        goes_on = _cell_kind(below) == kind or (kind == "number" and _cell_kind(below) == "year")
+        if goes_on or _cell_is_empty(below):
+            return True
+    return False
+
+
 def _detect_header(rows: list[list[str]]) -> int | Literal["infer"] | None:
     """Return `None` only when row 0 is unmistakably data values rather than column names."""
     if len(rows) < 2:  # noqa: PLR2004
@@ -764,8 +815,10 @@ def _detect_timestamp_columns(rows: list[list[str]], header: int | str | None) -
     names = rows[0]
     if len(set(names)) < len(names):
         return ()
+    # one name less than the data has columns: the first column is the index
+    offset = int(max(map(len, rows[1:])) == len(names) + 1)
     found = []
-    for i, name in enumerate(names):
+    for i, name in enumerate(names, offset):
         values = [r[i].strip() for r in rows[1:] if i < len(r)]
         values = [v for v in values if v not in _NA_MARKERS]
         if not name.strip() or not values:
@@ -1255,6 +1308,18 @@ def _analyze_sheet_rows(rows: list[list[Any]]) -> tuple[int | None, int | None]:
                         and not any(_cell_is_data_value(v) for v in p_cells)
                     ):
                         is_sparse_header = True
+                p_idx, p_row, p_w = preamble[-1]
+                if (
+                    not is_sparse_header
+                    and p_w >= 2  # noqa: PLR2004
+                    and table[0][0] == p_idx + 1
+                    and all(w < p_w for _i, _r, w in preamble[:-1])
+                    and _is_narrow_header(p_row, [r for _i, r, _w in table])
+                ):
+                    # more columns without a name: the title lines above it are skipped
+                    is_sparse_header = True
+                    first_row_idx, first_row = p_idx, p_row
+                    indexed = indexed[start_pos - 1 :]
                 if (
                     not is_sparse_header
                     and len(table) >= 2  # noqa: PLR2004
