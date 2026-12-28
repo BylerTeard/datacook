@@ -35,13 +35,13 @@ jobs:
         uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
-          cache-dependency-glob: pyproject.toml
+          cache-dependency-glob: uv.lock
           python-version: "3.15"
 
       - name: Install dependencies (uv sync)
-        run: uv sync --all-extras --no-group docs
+        run: uv sync --locked --all-extras --no-group docs
 
-      # ruff / ty come from the `lint` group (unpinned: the newest versions).
+      # ruff / ty come from the `lint` group (versions from uv.lock).
       - name: Check for code issues (ruff check)
         run: uv run --no-group docs ruff check .
 
@@ -104,12 +104,12 @@ jobs:
         uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
-          cache-dependency-glob: pyproject.toml
+          cache-dependency-glob: uv.lock
           cache-suffix: py${{ matrix.python_version }}
           python-version: ${{ matrix.python_version }}
 
       - name: Install dependencies (uv sync)
-        run: uv sync --all-extras --no-group docs
+        run: uv sync --locked --all-extras --no-group docs
 
       - name: Run tests
         # In parallel (pytest-xdist); coverage in the coverage job only
@@ -187,7 +187,7 @@ jobs:
         uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
-          cache-dependency-glob: pyproject.toml
+          cache-dependency-glob: uv.lock
 
       - name: Build wheel
         run: uv build --wheel --out-dir dist
@@ -251,7 +251,7 @@ jobs:
         uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
-          cache-dependency-glob: pyproject.toml
+          cache-dependency-glob: uv.lock
           cache-suffix: py3.15
 
       - name: Build package

@@ -247,6 +247,7 @@ feature without a row saying where it went or which owner decision dropped it. O
 
 ```bash
 uv sync --all-extras          # setup (Python 3.15)
+uv lock --upgrade             # newer dependencies: uv.lock is committed, CI installs it (--locked)
 uv run pytest                 # tests
 uv run ruff check . && uv run ruff format --check .
 uv run ty check               # type check (warnings fail too)

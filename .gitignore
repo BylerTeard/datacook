@@ -27,7 +27,6 @@ build/
 ideas/
 *.egg-info/
 
-uv.lock
 # copier-phil65 template
 .coverage
 junit.xml

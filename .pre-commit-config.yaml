@@ -13,6 +13,7 @@ repos:
     rev: v6.0.0
     hooks:
       - id: check-added-large-files
+        exclude: ^uv\.lock$
       # Codex reads 32 KiB of AGENTS.md in total and cuts off the rest without an error.
       - id: check-added-large-files
         alias: agents-md-size
