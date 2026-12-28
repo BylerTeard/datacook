@@ -12,6 +12,7 @@ import zipfile
 import pandas as pd
 import pytest
 
+from datacook.engine.ops import sources
 from datacook.engine.probe import (
     detect_csv,
     detect_encoding,
@@ -20,6 +21,7 @@ from datacook.engine.probe import (
     detect_json,
     detect_parquet,
     detect_sqlite,
+    detected_params,
 )
 
 
@@ -235,6 +237,125 @@ def test_detect_csv_thousands_and_headerless_dates(tmp_path: pathlib.Path) -> No
     dates = tmp_path / "nodatehdr.csv"
     dates.write_text("2026-01-01,true,12.5\n2026-01-02,false,15.0\n", encoding="utf-8")
     assert detect_csv(dates).header is None
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        pytest.param(
+            "Datum;Betrag\n01.02.2024;1.234,56\n15.03.2024;2.345,00\n",
+            {"Datum": ["01.02.2024", "15.03.2024"], "Betrag": [1234.56, 2345.0]},
+            id="dates",
+        ),
+        pytest.param(
+            "host;version;cost\n192.168.1.10;1.2.3;1.234,50\n10.0.0.1;2;12,50\n",
+            {
+                "host": ["192.168.1.10", "10.0.0.1"],
+                "version": ["1.2.3", "2"],
+                "cost": [1234.5, 12.5],
+            },
+            id="ip-addresses-versions",
+        ),
+        pytest.param(
+            'ids,population\n"3,4,5","1,234"\n"1,2","12,345"\n',
+            {"ids": ["3,4,5", "1,2"], "population": [1234, 12345]},
+            id="lists",
+        ),
+        pytest.param(
+            "Telefon;Betrag\n089 1234;1 234,50\n030 55;2 500,00\n",
+            {"Telefon": ["089 1234", "030 55"], "Betrag": [1234.5, 2500.0]},
+            id="phone-numbers",
+        ),
+        pytest.param(
+            ";;Betrag\n01.02.2024;1.2.3;1.234,56\n15.03.2024;2.0.1;2.345,00\n",
+            {
+                "Unnamed: 0": ["01.02.2024", "15.03.2024"],
+                "Unnamed: 1": ["1.2.3", "2.0.1"],
+                "Betrag": [1234.56, 2345.0],
+            },
+            id="unnamed-columns",
+        ),
+        pytest.param(
+            "Tag;Betrag;Währung;Saldo;Währung\n01.02.2024;1.234,56;EUR;2.345,00;EUR\n",
+            {
+                "Tag": ["01.02.2024"],
+                "Betrag": [1234.56],
+                "Währung": ["EUR"],
+                "Saldo": [2345.0],
+                "Währung.1": ["EUR"],
+            },
+            id="other-name-repeated",
+        ),
+        pytest.param(
+            "Text;Betrag;Text\nMiete;1.234,56;a\n01.02.2024;12,50;b\n",
+            {
+                "Text": ["Miete", "01.02.2024"],
+                "Betrag": [1234.56, 12.5],
+                "Text.1": ["a", "b"],
+            },
+            id="date-in-free-text-repeated-name",
+        ),
+        pytest.param(
+            "1;1;12,50\n2;Miete;1.234,56\n3;01.02.2024;7,00\n",
+            {"0": [1, 2, 3], "1": ["1", "Miete", "01.02.2024"], "2": [12.5, 1234.56, 7.0]},
+            id="date-in-free-text-no-header",
+        ),
+    ],
+)
+def test_detect_csv_thousands_leaves_other_columns_alone(
+    tmp_path: pathlib.Path, text: str, expected: dict[str, list[object]]
+) -> None:
+    path = tmp_path / "data.csv"
+    path.write_text(text, encoding="utf-8")
+    params = sources.ReadCsv.Params(path=str(path), **detected_params(detect_csv(path)))
+    assert sources.ReadCsv.apply(params).to_dict("list") == expected
+
+
+def test_detect_csv_thousands_keeps_number_columns(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "data.csv"
+    path.write_text(
+        'item,us,india,note\na,"-1,234.5","12,34,567.50",x\nb,"1,234,567","45,000","1,234"\n',
+        encoding="utf-8",
+    )
+    detected = detect_csv(path)
+    assert (detected.thousands, detected.text_columns) == (",", ())
+    df = pd.read_csv(path, thousands=detected.thousands)
+    assert df["us"].tolist() == [-1234.5, 1234567.0]
+    assert df["india"].tolist() == [1234567.5, 45000.0]
+
+
+def test_detect_csv_thousands_keeps_zero_amounts(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "data.csv"
+    path.write_text("item;price\na;1.234,56\nb;0.00\nc;12,50\n", encoding="utf-8")
+    detected = detect_csv(path)
+    assert (detected.thousands, detected.text_columns) == (".", ())
+
+
+def test_detect_csv_thousands_text_column_with_other_text(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "data.csv"
+    path.write_text("Datum;Betrag\n-;1.234,56\n15.03.2024;2.345,00\n", encoding="utf-8")
+    params = detected_params(detect_csv(path)) | {"na_values": ["-"]}  # only dates left
+    df = sources.ReadCsv.apply(sources.ReadCsv.Params(path=str(path), **params))
+    assert df["Datum"].isna().tolist() == [True, False]
+    assert df["Datum"].iloc[1] == "15.03.2024"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "1;1.5;12,50\n2;2;1.234,56\n",  # no header row
+        "a;a;b\n01.02.2024;x;1.234,56\n;y;2.345,00\n",  # `a` twice
+        "a;b\nx;01.02.2024;1.234,56\n",  # the first column is the index
+        "host;price\n10.0.0.1;12,50\n10.100.100.200;9,99\n",  # not needed for the prices
+        "weight;price\n0.500;12,50\n1.250;9,99\n",  # no grouped number starts with 0
+    ],
+)
+def test_detect_csv_drops_thousands_it_cannot_use(tmp_path: pathlib.Path, text: str) -> None:
+    path = tmp_path / "data.csv"
+    path.write_text(text, encoding="utf-8")
+    detected = detect_csv(path)
+    assert detected.decimal == ","
+    assert (detected.thousands, detected.text_columns) == (None, ())
 
 
 # --- JSON probing ------------------------------------------------------------------------
