@@ -3584,7 +3584,7 @@ msgstr ""
 #: datacook/engine/ops/combine.py:177
 msgid ""
 "Stack two or more tables: rows below each other (columns matched by name) or "
-"side by side."
+"side by side (rows matched by position)."
 msgstr ""
 
 #: datacook/engine/ops/combine.py:187 datacook/engine/ops/missing.py:239

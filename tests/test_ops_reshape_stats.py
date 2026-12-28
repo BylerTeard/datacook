@@ -57,8 +57,32 @@ def test_concat_needs_two_inputs(session: Session) -> None:
     with pytest.raises(ValueError, match="2 or more"):
         session.add(combine.Concat.record(), [root])
     assert _parse_one("df = pd.concat([df])").op_id == "custom_code"
-    record = _parse_one("df = pd.concat([df, b], axis='columns')", ("df", "b"))
+    record = _parse_one(
+        "df = pd.concat([df.reset_index(drop=True), b.reset_index(drop=True)], axis='columns')",
+        ("df", "b"),
+    )
     assert record == combine.Concat.record(axis="columns")
+
+
+@pytest.mark.parametrize("join", ["inner", "outer"])
+def test_concat_columns_matches_rows_by_position(join: str) -> None:
+    left = pd.DataFrame({"a": [1, 2, 3, 4]})
+    filtered = left[left["a"] > 2]
+    ordered = pd.DataFrame({"b": [10, 20, 30]}).sort_values("b", ascending=False)
+    repeated = pd.DataFrame({"c": [5, 6, 7]}, index=[1, 1, 0])
+    params = combine.Concat.Params(axis="columns", join=join)
+    result = combine.Concat.apply(params, filtered, ordered, repeated)
+    if join == "inner":
+        expected = pd.DataFrame({"a": [3, 4], "b": [30, 20], "c": [5, 6]})
+    else:
+        expected = pd.DataFrame({"a": [3, 4, None], "b": [30, 20, 10], "c": [5, 6, 7]})
+    pd.testing.assert_frame_equal(result, expected)
+
+
+@pytest.mark.parametrize("left", ["df", "df.reset_index(drop=True)"])
+def test_concat_columns_does_not_import_label_alignment(left: str) -> None:
+    with pytest.raises(parser.ParseError, match="multiple tables"):
+        _parse_one(f"df = pd.concat([{left}, b], axis='columns')", ("df", "b"))
 
 
 def test_concat_recipe_keeps_inputs(session: Session) -> None:
