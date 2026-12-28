@@ -16,6 +16,7 @@ from datacook.engine.ops import (
     OpError,
     categorical,
     columns,
+    combine,
     groups,
     missing,
     reshape,
@@ -401,6 +402,13 @@ LABELS = ".reset_index().rename(columns=str).rename_axis(columns=None)"
         f'pd.crosstab([df["k"]], df["c"], normalize=True){LABELS}',
         f'pd.crosstab([df["k"]], df["c"], normalize=0){LABELS}',
         f'df.set_index(["k"]).transpose().reset_index(names="column"){reshape.LABELS_TO_TEXT}',
+        'df[df["c"].str.contains("", na=False)]',
+        'df[df["c"].str.startswith("", na=False)]',
+        'df.assign(v=pd.cut(df["v"], [1]))',
+        (
+            'df.pivot_table(index=["k"], columns="c", values="v", fill_value="n")'
+            ".reset_index().rename(columns=str).rename_axis(columns=None)"
+        ),
     ],
 )
 def test_valid_calls_that_an_op_cannot_express_are_custom_code(call: str) -> None:
@@ -427,3 +435,38 @@ def test_valid_calls_that_an_op_cannot_express_are_custom_code(call: str) -> Non
 def test_wrong_values_of_these_calls_are_errors(call: str, op: str) -> None:
     with pytest.raises(parser.ParseError, match=f"line 1: {op}"):
         parser.parse(f"df = {call}", default_ops(), inputs=["df"])
+
+
+def test_correlation_without_a_minimum_of_values() -> None:
+    text = 'df = df.corr(min_periods=0).reset_index(names="column")'
+    [record] = parser.parse(text, default_ops(), inputs=["df"]).records
+    assert record.op_id == "corr"
+    assert record.params.model_dump()["min_periods"] == 0
+
+
+@pytest.mark.parametrize(
+    ("arguments", "params"),
+    [
+        ('how="left_anti", on=["k"]', {"how": "left_anti"}),
+        ('how="right_anti", on=["k"]', {"how": "right_anti"}),
+        ('how="outer", on=["k"], indicator="src"', {"indicator": True, "indicator_name": "src"}),
+        ('how="outer", on=["k"], indicator=True', {"indicator": True, "indicator_name": ""}),
+    ],
+)
+def test_merges_that_find_rows_without_a_match(arguments: str, params: dict[str, object]) -> None:
+    """The import refused them, and a merge of two tables cannot be custom code."""
+    text = f"df = df.merge(b, {arguments})"
+    [record] = parser.parse(text, default_ops(), inputs=["df", "b"]).records
+    assert record.op_id == "merge"
+    assert record.params.model_dump().items() >= params.items()
+    op = default_ops()["merge"]
+    assert op.to_code(record.params, ["df", "b"], "df") == text
+    left, right = pd.DataFrame({"k": [1, 2]}), pd.DataFrame({"k": [2, 3]})
+    namespace = {"df": left, "b": right}
+    exec(text, namespace)
+    pd.testing.assert_frame_equal(op.apply(record.params, left, right), namespace["df"])
+
+
+def test_the_name_of_the_indicator_needs_the_indicator() -> None:
+    params = combine.Merge.Params(on=["k"], indicator_name="src")
+    assert combine.Merge.to_code(params, ["a", "b"], "out") == 'out = a.merge(b, on=["k"])'

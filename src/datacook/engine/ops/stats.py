@@ -284,7 +284,7 @@ class Covariance(SubsetCallOp):
 
     class Params(base.Params):
         columns: Subset = _subset()
-        min_periods: int | None = Field(None, title=N_("Minimum values"), ge=1)
+        min_periods: int | None = Field(None, title=N_("Minimum values"), ge=0)
         ddof: int = Field(1, title=N_("Delta degrees of freedom"), ge=0)
         numeric_only: bool = _numeric_only()
 
@@ -321,7 +321,7 @@ class Correlation(SubsetCallOp):
     class Params(base.Params):
         columns: Subset = _subset()
         method: CorrelationMethod = _method()
-        min_periods: int = Field(1, title=N_("Minimum values"), ge=1)
+        min_periods: int = Field(1, title=N_("Minimum values"), ge=0)
         numeric_only: bool = _numeric_only()
 
     @classmethod
@@ -536,3 +536,11 @@ class Bin(series.SeriesOp):
             if self.labels is not None and len(self.labels) != n:
                 raise ValueError(f"{n} labels needed")
             return self
+
+    @classmethod
+    def match_expr(cls, node: ast.expr, var: str) -> tuple[str, dict[str, Any]] | None:
+        found = super().match_expr(node, var)
+        bins = found[1].get("bins") if found is not None else None
+        if isinstance(bins, (list, tuple)) and len(bins) == 1:
+            return None  # valid pandas without any bin: user code
+        return found

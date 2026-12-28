@@ -3657,6 +3657,19 @@ msgstr ""
 msgid "Sort groups"
 msgstr ""
 
+#: datacook/engine/ops/combine.py:160
+msgid ""
+"left_anti / right_anti: the rows of one table without a match in the other."
+msgstr ""
+
+#: datacook/engine/ops/combine.py:177
+msgid "Name of the indicator column"
+msgstr ""
+
+#: datacook/engine/ops/combine.py:178
+msgid "Empty: _merge"
+msgstr ""
+
 #: datacook/engine/ops/dates.py:23
 msgid "Convert to date / time"
 msgstr ""

@@ -3823,6 +3823,21 @@ msgstr "Fehlende Schlüssel entfernen"
 msgid "Sort groups"
 msgstr "Gruppen sortieren"
 
+#: datacook/engine/ops/combine.py:160
+msgid ""
+"left_anti / right_anti: the rows of one table without a match in the other."
+msgstr ""
+"left_anti / right_anti: die Zeilen einer Tabelle ohne Treffer in der "
+"anderen."
+
+#: datacook/engine/ops/combine.py:177
+msgid "Name of the indicator column"
+msgstr "Name der Indikatorspalte"
+
+#: datacook/engine/ops/combine.py:178
+msgid "Empty: _merge"
+msgstr "Leer: _merge"
+
 #: datacook/engine/ops/dates.py:23
 msgid "Convert to date / time"
 msgstr "In Datum / Zeit umwandeln"
