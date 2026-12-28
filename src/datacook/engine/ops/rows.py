@@ -582,6 +582,8 @@ class SliceRows(base.Op):
             )
         except ValueError:
             return None
+        if isinstance(step, int) and step < 0:
+            return None  # rows in reverse (`df.iloc[::-1]`): user code
         return base.Match(cls.Params(start=start, stop=stop, step=step), (frame,), output)
 
 

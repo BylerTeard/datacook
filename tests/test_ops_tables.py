@@ -373,6 +373,22 @@ LABELS = ".reset_index().rename(columns=str).rename_axis(columns=None)"
         'df.assign(v_bin=pd.cut(df["v"], 3, labels=[1, 2, 3]))',
         'df.assign(r=df["r"].cat.rename_categories({1: "low", 2: "high"}))',
         'df.assign(r=df["r"].cat.rename_categories(["low", "high"]))',
+        "df.iloc[::-1]",
+        "df.iloc[3:0:-2]",
+        "df[[]]",
+        'df[df["k"].isin([])]',
+        'df[~df["k"].isin(())]',
+        "df.drop(columns=[])",
+        "df.rename(columns={})",
+        'df[df["c"].str.startswith(("x", "y"), na=False)]',
+        'df.assign(v=df["v"].rolling("7D").mean())',
+        'df.assign(v=df.rolling("7D", on=None)["v"].mean())',
+        'df.assign(v=df["v"].rolling(3).skew())',
+        'df.assign(v=df["v"].expanding().skew())',
+        f'pd.crosstab([df["k"]], df["c"], rownames=["r"], colnames=["s"]){LABELS}',
+        f'pd.crosstab([df["k"]], df["c"], normalize=True){LABELS}',
+        f'pd.crosstab([df["k"]], df["c"], normalize=0){LABELS}',
+        f'df.set_index(["k"]).transpose().reset_index(names="column"){reshape.LABELS_TO_TEXT}',
     ],
 )
 def test_valid_calls_that_an_op_cannot_express_are_custom_code(call: str) -> None:
@@ -380,6 +396,22 @@ def test_valid_calls_that_an_op_cannot_express_are_custom_code(call: str) -> Non
     text = f"df = {call}"
     table = pd.DataFrame({"k": [1, 1, 2, 2], "c": list("xyxy"), "v": [1.0, 2.0, 3.0, 4.0]})
     table["r"] = pd.Categorical([1, 2, 1, 2])
+    table.index = pd.date_range("2026", periods=4)
     exec(text, {"df": table, "pd": pd})  # valid pandas
     [record] = parser.parse(text, default_ops(), inputs=["df"]).records
     assert record.op_id == "custom_code"
+
+
+@pytest.mark.parametrize(
+    ("call", "op"),
+    [
+        ("df.iloc[::0]", "slice_rows"),
+        ('df.assign(v=df["v"].rolling(3, min_periods=-1).mean())', "rolling"),
+        ('df.assign(v=df["v"].expanding(min_periods=-1).mean())', "expanding"),
+        (f'pd.crosstab([df["k"]], df["c"], normalize="bogus"){LABELS}', "crosstab"),
+        (f'pd.crosstab([df["k"]], df["c"], normalize=2){LABELS}', "crosstab"),
+    ],
+)
+def test_wrong_values_of_these_calls_are_errors(call: str, op: str) -> None:
+    with pytest.raises(parser.ParseError, match=f"line 1: {op}"):
+        parser.parse(f"df = {call}", default_ops(), inputs=["df"])
