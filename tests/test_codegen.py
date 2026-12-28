@@ -7,7 +7,7 @@ lazy import pathlib
 import pandas as pd
 import pytest
 
-from datacook.engine import Session, codegen, default_ops, parser
+from datacook.engine import Session, codegen, parser
 from datacook.engine.node import Node
 from datacook.engine.ops import base, code, columns, combine, missing, rows, sources
 from datacook.i18n import _
@@ -248,6 +248,15 @@ CUSTOM_CASES = {
     "comments": '# leading comment\ndf["b"] = 1\n# trailing comment',
     "comment_only": "# only a comment",
     # indenting a triple-quoted string for the function form would change its value (#55)
+    # code for a module, not for a function (#131)
+    "star_import": 'from math import *\ndf["c"] = floor(2.5)',
+    "future": 'from __future__ import annotations\ndf["c"] = """\\n"""',
+    "global": (
+        "total = 0\ndef add(v):\n    global total\n    total += v\n"
+        "    return total\ndf['c'] = df['a'].map(add)"
+    ),
+    "star_return": 'from math import *\ndf["c"] = """a\nreturn b"""',
+    "star_quotes": "from math import *\ndf['c'] = '''a\n b''' + \"\"\"\\t\"\"\"",
     "triple_quoted": 'df["s"] = """x\ny\n  z"""\ndf["t"] = f"""{len(df)}\n{df["a"].sum()}\n"""',
 }
 
@@ -648,9 +657,6 @@ def test_import_keeps_definitions_for_the_steps_using_them(
 ) -> None:
     """Custom steps failed: imports were dropped, constants and functions steps of their own."""
     script = f"{READ}{definitions}\n\n{text}\n"
-    if "import *" in definitions:  # exporting it needs #131
-        assert parser.parse(script, default_ops()).records[-1] == code.CustomCode.record(code=code_)
-        return
     records = _import_like_python(script)
     assert len(records) == 2
     assert records[1] == code.CustomCode.record(code=code_)

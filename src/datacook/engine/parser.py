@@ -11,8 +11,9 @@ aliases (`a = b`, `a = b.copy(deep=False)`) only rebind names; after `a = b` bot
 table, so a custom step that changes one of them in place is the step of both. Custom code on
 a branch variable (or with blank lines, only comments, or a result that is not seen to be in
 `df`) is generated as `def custom_step(df): ...` + `out = custom_step(var.copy(deep=False))` and
-parsed back. The plot blocks of an exported script are skipped (`# Plot: ...` blocks and the
-final `plt.show()`; the plots themselves are not read back).
+parsed back; code that needs a module of its own (star and `__future__` imports, `global`) is
+in the function as a text for `exec`. The plot blocks of an exported script are skipped
+(`# Plot: ...` blocks and the final `plt.show()`; the plots themselves are not read back).
 
 A step's code has `df`, `pd` and `np` only, so imports, constants, functions and other
 statements that define names without a table (`engine.definitions`) are put at the top of the
@@ -36,7 +37,7 @@ import pydantic
 from datacook import i18n
 from datacook.engine.definitions import Definitions, names_of
 from datacook.engine.ops import Match, OpRecord, base
-from datacook.engine.ops.code import FUNCTION, VAR, CustomCode, dedent_body
+from datacook.engine.ops.code import FUNCTION, VAR, CustomCode, dedent_body, module_code
 
 
 if TYPE_CHECKING:
@@ -771,8 +772,6 @@ def _parse(
             and not func.decorator_list
             and lines[func.lineno - 1].strip() == f"def {FUNCTION}({VAR}):"
             and isinstance(ret := func.body[-1], ast.Return)
-            and isinstance(ret.value, ast.Name)
-            and ret.value.id == VAR
             and assign is not None
             and isinstance(value := assign[1], ast.Call)
             and isinstance(value.func, ast.Name)
@@ -783,8 +782,11 @@ def _parse(
             and arg.id in bound
         ):
             return False
-        code = dedent_body("\n".join(lines[func.lineno : ret.lineno - 1])).strip("\n")
-        if not code.strip():
+        if isinstance(ret.value, ast.Name) and ret.value.id == VAR:
+            code = dedent_body("\n".join(lines[func.lineno : ret.lineno - 1])).strip("\n")
+        else:
+            code = module_code(func)
+        if not code or not code.strip():
             return False
         record = OpRecord(CustomCode.id, CustomCode.Params(code=code))
         name = step_name(comment_above(func.lineno), CustomCode)
