@@ -645,9 +645,12 @@ class ReadCsv(ReadOp):
             json_schema_extra={"choices": _CSV_ENGINES, "section": base.MORE_OPTIONS},
         )
         low_memory: bool = Field(
-            True,
+            False,
             title=N_("Low-memory chunks"),
-            description=N_("Disable to inspect full columns before inferring types (C parser)."),
+            description=N_(
+                "Read large files faster, in parts: a column with text in only some of them"
+                " then holds both numbers and text (C parser)."
+            ),
             json_schema_extra={"section": base.MORE_OPTIONS},
         )
         float_precision: FloatPrecision | None = Field(
@@ -718,6 +721,38 @@ class ReadCsv(ReadOp):
                 msg = "nrows is not supported with the PyArrow engine"
                 raise ValueError(msg)
             return self
+
+    @classmethod
+    def _c_parser(cls, params: Params) -> bool:
+        """Whether pandas reads the file with its C parser (it alone knows `low_memory`)."""
+        sep = params.sep
+        return (
+            params.engine in (None, "c")
+            and sep is not None
+            and (sep == r"\s+" or len(sep.encode("utf-8", "surrogatepass")) == 1)
+            and params.quotechar.isascii()
+            and not params.skipfooter
+        )
+
+    @classmethod
+    def call_args(cls, params: Any) -> tuple[list[Any], dict[str, Any]]:
+        """`low_memory=False`, unlike pandas, whose own default is left out of the code.
+
+        In parts, a column gets the type of each part: numbers here, text there. The other
+        parsers do not take the argument.
+        """
+        args, kwargs = super().call_args(params)
+        kwargs.pop("low_memory", None)
+        if params.low_memory != cls._c_parser(params):
+            kwargs["low_memory"] = params.low_memory
+        return args, kwargs
+
+    @classmethod
+    def params_from_call(cls, args: list[Any], kwargs: dict[str, Any]) -> Any:
+        params: Any = super().params_from_call(args, kwargs)
+        if params is None or "low_memory" in kwargs:
+            return params
+        return params.model_copy(update={"low_memory": cls._c_parser(params)})
 
     @classmethod
     def _needs_str_columns(cls, params: Params) -> bool:
