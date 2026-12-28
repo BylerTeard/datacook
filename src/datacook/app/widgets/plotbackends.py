@@ -61,6 +61,10 @@ class PlotCanvas(Protocol):
         """Size of the data area in device pixels and (with `ranges`) the visible ranges."""
         ...
 
+    def set_ranges(self, x: tuple[float, float], y: tuple[float, float]) -> None:
+        """Show the given data ranges when switching renderers during a zoom."""
+        ...
+
     def show_data(self, data: PlotData, *, fit: bool) -> None:
         """Replace what is drawn; `fit`: ranges to the data bounds."""
         ...

@@ -20,6 +20,7 @@ from datacook.engine.plots import (
     DensityLayer,
     GroupDensityLayer,
     MatrixLayer,
+    PlotData,
     PlotSource,
     View,
     XYLayer,
@@ -37,6 +38,18 @@ def _data(case: str, rows: int = 2000) -> object:
     kind_id, params = CASES[case]
     kind = default_plots()[kind_id]
     return kind.prepare(kind.Params(**params), PlotSource(_frame(rows)), View(700, 400))
+
+
+def test_zoom_precision_depends_on_the_visible_offsets_in_both_axes() -> None:
+    start = 1_704_067_200.0
+    end = start + 366 * 86_400
+    data = PlotData((), x_bounds=(start, end), y_bounds=(0, 2**24))
+    # Near the far end the float32 step is two seconds, even after subtracting start.
+    assert gpuarrays.needs_fallback(data, View(700, 400, (end - 10, end)))
+    assert not gpuarrays.needs_fallback(data, View(700, 400, (start, start + 10)))
+    assert not gpuarrays.needs_fallback(data, View(700, 400, (end - 1400, end)))
+    assert gpuarrays.needs_fallback(data, View(700, 400, y_range=(2**24 - 1, 2**24)))
+    assert not gpuarrays.needs_fallback(data, View())
 
 
 def test_positions_are_float32_xyz_relative_to_the_origin() -> None:

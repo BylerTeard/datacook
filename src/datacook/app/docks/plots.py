@@ -155,6 +155,8 @@ class PlotDock(QtWidgets.QWidget):
         """Why GPU plots are not available (no adapter, the stack failed); None: unknown / ok."""
         self._probing = False
         self._fallback_note = ""
+        self._precision_fallback = False
+        """Use pyqtgraph for a fine zoom until the next fit, keeping the GPU preference."""
         self._failed_record: PlotRecord | None = None
         """The plot the GPU renderer failed to draw: pyqtgraph draws it (others: the GPU)."""
         self.status = QtWidgets.QLabel()
@@ -546,6 +548,8 @@ class PlotDock(QtWidgets.QWidget):
             self._cancel()  # a running job is for what was shown before
             return
         self._dirty = False
+        if fit:
+            self._precision_fallback = False
         if self.record is not None and self.source is not None:
             if self._waiting_for_gpu():
                 self._cancel()
@@ -556,8 +560,11 @@ class PlotDock(QtWidgets.QWidget):
                 return
             shown = self.view
             self._ensure_view()
-            if self.view is not shown:  # another renderer: its ranges are not the plot's yet
-                fit, view = True, None
+            if self.view is not shown:
+                if self.view is not None and view and view.x_range and view.y_range:
+                    self.view.set_ranges(view.x_range, view.y_range)
+                else:
+                    fit, view = True, None
         self.placeholder.setVisible(self.view is None or self.record is None)
         if self.view is not None:
             self.view.setVisible(self.record is not None)
@@ -598,6 +605,8 @@ class PlotDock(QtWidgets.QWidget):
         """The renderer that draws now: the chosen one if it can, else pyqtgraph."""
         backend = plotbackends.BACKENDS[self.backend_id]
         if not backend.installed() or (backend.gpu and self.gpu is None):
+            return plotbackends.FALLBACK
+        if backend.gpu and self._precision_fallback:
             return plotbackends.FALLBACK
         if backend.gpu and self.record is not None and self.record == self._failed_record:
             return plotbackends.FALLBACK
@@ -754,9 +763,15 @@ class PlotDock(QtWidgets.QWidget):
         self._show_canvas(canvas)
 
     def _on_view_changed(self, canvas: PlotCanvas, view: View) -> None:
-        if canvas is not self.view or self.record is None or not self.kind.zoomable:
+        if canvas is not self.view or self.record is None:
             return
-        if canvas.data is not None and canvas.data.exact:
+        if (
+            canvas is self.views.get(plotbackends.FASTPLOTLIB.id)
+            and canvas.data is not None
+            and gpuarrays.needs_fallback(canvas.data, view)
+        ):
+            self._precision_fallback = True
+        elif not self.kind.zoomable or (canvas.data is not None and canvas.data.exact):
             return  # every row is drawn: the renderer zooms by itself
         self.refresh(view=view)
 
@@ -811,6 +826,8 @@ class PlotDock(QtWidgets.QWidget):
         ]
         if data.note:
             parts.append(data.note)
+        if self._precision_fallback:
+            parts.append(str(plotbackends.FALLBACK.title))
         if note:
             parts.append(note)
         if plotbackends.BACKENDS[self.backend_id].gpu and self.gpu_error is not None:
