@@ -10,9 +10,9 @@ cannot drift. Ops working on selected columns derive from `ops.series.ColumnOp`.
 """
 
 import ast
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Self
 lazy import copy
 lazy import importlib
 lazy import importlib.util
@@ -58,6 +58,19 @@ def _same_value(a: Any, b: Any) -> bool:
     return bool(a == b)
 
 
+def _positive_zeros(value: Any) -> Any:
+    match value:
+        case float():
+            return value or 0.0
+        case dict():
+            return {k: _positive_zeros(v) for k, v in value.items()}
+        case list():
+            return [_positive_zeros(v) for v in value]
+        case tuple() if type(value) is tuple:
+            return tuple(_positive_zeros(v) for v in value)
+    return value
+
+
 class Params(pydantic.BaseModel):
     """Base for op parameters: immutable, unknown keys rejected.
 
@@ -65,6 +78,13 @@ class Params(pydantic.BaseModel):
     """
 
     model_config = pydantic.ConfigDict(frozen=True, extra="forbid")
+
+    @pydantic.model_validator(mode="after")
+    def _no_negative_zeros(self) -> Self:
+        """0.0 for -0.0: no table has it (`OpRecord.zeros`), so no filter would find it."""
+        values = vars(self)  # not `setattr`: the model is frozen
+        values.update({name: _positive_zeros(value) for name, value in values.items()})
+        return self
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, pydantic.BaseModel):
@@ -239,9 +259,14 @@ class OpRecord:
 
     op_id: str
     params: Params
+    zeros: bool = field(default=False, compare=False)
+    """The step gave -0.0, which the session turns into 0.0: its code has a line for that
+    (`codegen.ZEROS_CODE`). Set by the session each time it computes the step; no choice of
+    the user, so records that differ in it are equal."""
 
     def to_json(self) -> dict[str, Any]:
-        return {"op": self.op_id, "params": self.params.model_dump(mode="json")}
+        data = {"op": self.op_id, "params": self.params.model_dump(mode="json")}
+        return data | {"zeros": True} if self.zeros else data
 
 
 # --- column references -------------------------------------------------------------------

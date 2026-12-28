@@ -108,7 +108,8 @@ def _as_custom_code(entry: Mapping[str, Any], registry: Registry[type[Op]]) -> O
         record = valid.model_copy(update={field: value})
     code = op.to_code(record, ["df"], "df")
     custom = registry[CUSTOM_CODE]
-    return OpRecord(custom.id, custom.Params.model_validate({"code": code}))
+    params = custom.Params.model_validate({"code": code})
+    return OpRecord(custom.id, params, entry.get("zeros") is True)
 
 
 def code_steps(

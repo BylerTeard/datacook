@@ -14,6 +14,8 @@ a branch variable (or with blank lines, only comments, or a result that is not s
 parsed back; code that needs a module of its own (star and `__future__` imports, `global`) is
 in the function as a text for `exec`. The plot blocks of an exported script are skipped
 (`# Plot: ...` blocks and the final `plt.show()`; the plots themselves are not read back).
+The line that turns -0.0 into 0.0 at the end of a step's block (`codegen.ZEROS_CODE`) is no step
+of its own but a mark of that step (`OpRecord.zeros`).
 
 A step's code has `df`, `pd` and `np` only, so imports, constants, functions and other
 statements that define names without a table (`engine.definitions`) are put at the top of the
@@ -28,13 +30,14 @@ that only do something (`pd.set_option(...)`) become one custom step after the f
 """
 
 import ast
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import re
 from typing import TYPE_CHECKING
 
 import pydantic
 
 from datacook import i18n
+from datacook.engine.codegen import ZEROS_CODE
 from datacook.engine.definitions import Definitions, names_of
 from datacook.engine.ops import Match, OpRecord, base
 from datacook.engine.ops.code import FUNCTION, VAR, CustomCode, dedent_body, module_code
@@ -418,6 +421,14 @@ def _start(stmt: ast.stmt) -> int:
     """First line of `stmt`, including its decorators."""
     decorators = getattr(stmt, "decorator_list", ())
     return min([stmt.lineno, *(d.lineno for d in decorators)])
+
+
+def _zeros_line(stmt: ast.stmt) -> str | None:
+    """`x` for the line `codegen.ZEROS_CODE` on `x`."""
+    assign = base.assignment(stmt)
+    if assign is None or not base.same_block([stmt], ZEROS_CODE.format(assign[0])):
+        return None
+    return assign[0]
 
 
 def _uncopy(value: ast.expr) -> ast.expr:
@@ -929,6 +940,23 @@ def _parse(
             span = (stmt.lineno, stmt.end_lineno or stmt.lineno)
             add_step(OpRecord(op.id, found.params), found.inputs, found.output, name, span)
 
+    def process_block(block: list[ast.stmt], rest: Sequence[ast.stmt]) -> None:
+        """`process`, but the last line of a step with -0.0 only marks that step."""
+        table = _zeros_line(block[-1]) if len(block) > 1 else None
+        if table is None:
+            process(block, rest)
+            return
+        n = len(result.steps)
+        process(block[:-1], [block[-1], *rest])
+        index = bound.get(table, -1)
+        if index < n:  # not made by a step of this block
+            process(block[-1:], rest)
+            return
+        step = result.steps[index]
+        end = block[-1].end_lineno or block[-1].lineno
+        record = replace(step.record, zeros=True)
+        result.steps[index] = replace(step, record=record, end_lineno=end)
+
     body = module.body
     # blocks: separated by blank lines (codegen writes one step per block)
     block: list[ast.stmt] = []
@@ -939,11 +967,11 @@ def _parse(
             first_line = start - 1 if comment_above(start) else start
             gap = lines[prev_end : first_line - 1]
             if any(not line.strip() for line in gap):
-                process(block, body[i:])
+                process_block(block, body[i:])
                 block = []
         block.append(stmt)
     if block:
-        process(block, ())
+        process_block(block, ())
     result.variables = {k: v for k, v in bound.items() if v >= 0}
     if not result.steps:
         items = [item.stmt for item in known.items if item.runs_code]

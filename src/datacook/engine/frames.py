@@ -25,7 +25,7 @@ lazy import pyarrow.compute as pc
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Generator, Sequence
 
 type Frame = pd.DataFrame
 type Backend = Literal["pandas"]
@@ -171,6 +171,83 @@ def compact(frame: Frame) -> Frame:
     result = pd.concat(cols, axis=1)
     result.columns = frame.columns
     return result
+
+
+def _float_values(frame: Frame) -> Generator[tuple[int, np.ndarray, Any]]:
+    """`(position, values, valid)` of the float columns, without a copy (Arrow: per chunk).
+
+    `values`: also what the memory of missing values holds; `valid()`: where there is a value.
+    """
+    for i, dtype in enumerate(frame.dtypes):
+        if getattr(dtype, "kind", None) != "f":
+            continue
+        arr = frame.iloc[:, i].array
+        if isinstance(arr, pd.arrays.ArrowExtensionArray):
+            for chunk in arr._pa_array.chunks:
+                if (data := chunk.buffers()[1]) is not None and len(chunk):
+                    np_type = chunk.type.to_pandas_dtype()
+                    start = chunk.offset * np.dtype(np_type).itemsize
+                    values = np.frombuffer(data, np_type, len(chunk), start)
+                    yield i, values, functools.partial(_valid_in_chunk, chunk)
+        elif isinstance(arr, pd.arrays.FloatingArray):
+            yield i, arr._data, functools.partial(np.invert, arr._mask)
+        elif isinstance(arr, pd.arrays.NumpyExtensionArray):
+            yield i, arr.to_numpy(), lambda: True
+
+
+def _valid_in_chunk(chunk: Any) -> np.ndarray:
+    return chunk.is_valid().to_numpy(zero_copy_only=False)
+
+
+def _place(values: np.ndarray) -> tuple[Any, ...]:
+    return values.__array_interface__["data"][0], values.strides, len(values)
+
+
+def _has_negative_zero(values: np.ndarray, valid: Callable[[], Any]) -> bool:
+    """Whether a value is -0.0: the smallest integer, read as bits (one pass, no copy)."""
+    if not len(values) or values.dtype.itemsize > 8:  # noqa: PLR2004 - long double
+        return False
+    bits = values.view(values.dtype.str.replace("f", "i"))
+    smallest = np.iinfo(bits.dtype).min
+    return bits.min() == smallest and bool(((bits == smallest) & valid()).any())
+
+
+def without_negative_zeros(frame: Frame, inputs: Sequence[Frame] = ()) -> Frame | None:
+    """`frame` with 0.0 for -0.0 in its float columns; None if it has none (nothing to do).
+
+    -0.0 equals 0.0, but Arrow's hashing takes them for two values: two groups, two merge
+    keys, `isin([0.0])` misses one, and pandas fails to sort by such a column and another.
+    Columns that share their memory with `inputs` (frames without -0.0) are not looked at,
+    and unchanged columns stay shared. The same in a script: `codegen.ZEROS_CODE`. Not the index
+    and the categories of a column.
+    """
+    known = {_place(values) for table in inputs for _i, values, _valid in _float_values(table)}
+    found = {
+        i: None
+        for i, values, valid in _float_values(frame)
+        if _place(values) not in known and _has_negative_zero(values, valid)
+    }
+    if not found:
+        return None
+    out = frame.copy(deep=False)
+    for i in found:
+        out.isetitem(i, frame.iloc[:, i].replace(-0.0, 0.0))
+    return out
+
+
+def negative_zero_hint(error: Exception, inputs: Sequence[Frame]) -> str | None:
+    """What to do if pandas failed on 0.0 and -0.0 in the index, which is left as it is."""
+    if "Categorical categories must be unique" not in str(error):
+        return None
+    levels = [f.index.get_level_values(i) for f in inputs for i in range(f.index.nlevels)]
+    if all(without_negative_zeros(pd.DataFrame({0: level})) is None for level in levels):
+        return None
+    return "the row index has both 0.0 and -0.0, which count as two values. Reset the index first"
+
+
+def error_hint(error: Exception, inputs: Sequence[Frame]) -> str | None:
+    """A text that says what to do about an op's error, where its own does not."""
+    return long_integer_hint(error, inputs) or negative_zero_hint(error, inputs)
 
 
 PARALLEL_MIN_ROWS = 100_000
