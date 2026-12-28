@@ -2858,8 +2858,8 @@ msgid "pyqtgraph (CPU)"
 msgstr "pyqtgraph (CPU)"
 
 #: datacook/app/widgets/plotbackends.py:110
-msgid "fastplotlib (GPU)"
-msgstr "fastplotlib (GPU)"
+msgid "fastplotlib (GPU, experimental)"
+msgstr "fastplotlib (GPU, experimentell)"
 
 #: datacook/app/widgets/plotbackends.py:140
 #, python-brace-format

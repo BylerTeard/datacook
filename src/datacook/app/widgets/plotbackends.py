@@ -5,9 +5,10 @@ knows nothing else about it. Two backends, chosen in the dock (persisted in
 `AppSettings.plot_backend`):
 
 - `pyqtgraph` (extra `plots`, `widgets/plotview.py`): QPainter, CPU. Always the fallback.
-- `fastplotlib` (extra `gpuplots`, `widgets/gpuplotview.py`): wgpu (Vulkan / Metal / DX12)
-  through pygfx. Takes full-resolution lines and scatters up to
-  `AppSettings.gpu_plot_points` points (`View.raw_points`): the GPU draws every row, and
+- `fastplotlib` (extra `gpuplots`, `widgets/gpuplotview.py`), experimental and never the
+  default: wgpu (Vulkan / Metal / DX12) through pygfx. Takes full-resolution lines and
+  scatters up to `AppSettings.gpu_plot_points` points (`View.raw_points`): the GPU
+  draws every row, and
   zooming needs no new reduction. Above that it gets the same reduced data as pyqtgraph.
 
 Nothing here imports pyqtgraph, wgpu or fastplotlib at module level: importing
@@ -113,7 +114,9 @@ class Backend:
 
 
 PYQTGRAPH = Backend("pyqtgraph", _("pyqtgraph (CPU)"), "pyqtgraph", "plots")
-FASTPLOTLIB = Backend("fastplotlib", _("fastplotlib (GPU)"), "fastplotlib", "gpuplots", gpu=True)
+FASTPLOTLIB = Backend(
+    "fastplotlib", _("fastplotlib (GPU, experimental)"), "fastplotlib", "gpuplots", gpu=True
+)
 BACKENDS: dict[str, Backend] = {b.id: b for b in (PYQTGRAPH, FASTPLOTLIB)}
 FALLBACK = PYQTGRAPH
 

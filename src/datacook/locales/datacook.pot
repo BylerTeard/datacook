@@ -2741,7 +2741,7 @@ msgid "pyqtgraph (CPU)"
 msgstr ""
 
 #: datacook/app/widgets/plotbackends.py:110
-msgid "fastplotlib (GPU)"
+msgid "fastplotlib (GPU, experimental)"
 msgstr ""
 
 #: datacook/app/widgets/plotbackends.py:140

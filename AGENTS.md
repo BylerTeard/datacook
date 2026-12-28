@@ -335,7 +335,8 @@ Docs: `documentation.yml` -> GitHub Pages.
   off screen to compile their shaders (`gpugraphics.warm_up`); a new graphic kind or
   material option in `gpuplotview` goes through `gpugraphics` so the warm-up draws it too
   (`test_the_warm_up_compiles_the_shaders_of_the_view`).
-  fastplotlib positions are float32: `gpuarrays` builds them relative to an origin.
+  fastplotlib positions are float32: `gpuarrays` builds them relative to an origin. It is
+  experimental (owner, 2026-12-28): never the default, extra `gpuplots` not in `all`.
 - New UI strings: add the German translation (`uv run duty lang`, edit
   `locales/de/LC_MESSAGES/datacook.po`, compile) or `test_german_catalog_is_complete` fails.
 - Tests that close a `MainWindow` with unsaved changes rely on the autouse fixture in

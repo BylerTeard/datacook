@@ -196,7 +196,7 @@ agents = [
   "prettyqt[markdown]>=1.79.0",
 ]
 all = [
-  "datacook-app[agents,console,excel,gpuplots,mcp,plots,samples,sklearn]",
+  "datacook-app[agents,console,excel,mcp,plots,samples,sklearn]",
 ]
 console = [
   "ipykernel>=7.4.0",
@@ -207,8 +207,8 @@ excel = [
   "openpyxl>=3.1.5",
 ]
 gpuplots = [
-  # GPU plot backend of the Plot dock (wgpu: Vulkan / Metal / DX12), next to pyqtgraph
-  # (its fallback: `plots`)
+  # Experimental GPU plot backend of the Plot dock (wgpu: Vulkan / Metal / DX12), next to
+  # pyqtgraph (its fallback: `plots`). Not in `all`: only for those who ask for it
   "datacook-app[plots]",
   "fastplotlib>=0.7.0",
 ]

@@ -67,13 +67,16 @@ pip install "datacook-app[excel]"
 datacook
 ```
 
-Extras: `excel` (Excel files), `plots` (draw plots in the Plot dock, pyqtgraph), `gpuplots`
-(a second Plot dock renderer on the GPU, fastplotlib: every row of big lines and scatters;
-needs a Vulkan / Metal / DirectX 12 adapter, not in the standalone binaries), `console`
+Extras: `excel` (Excel files), `plots` (draw plots in the Plot dock, pyqtgraph), `console`
 (IPython console for a step's table), `sklearn` (clustering and other estimators), `samples`
 (sample datasets), `mcp` (serve DataCook to agents, see below), `agents` (the Agent dock: chat
 with an ACP agent in the app); `all` = all of these; e.g.
 `uv tool install "datacook-app[excel,plots]"`.
+
+Experimental, and not part of `all`: `gpuplots`, a second Plot dock renderer on the GPU
+(fastplotlib), which draws every row of big lines and scatters. It needs a Vulkan / Metal /
+DirectX 12 adapter and is chosen under "Renderer". Positions are 32-bit: far from the start of
+a long axis points can be slightly off (up to a second in a year of data).
 
 ## The app
 
@@ -120,7 +123,7 @@ puts them back; the layout is restored on the next start):
 | Recipes (right, tab) | saved recipes: details, run on the selected step, run on files |
 | Code (bottom) | the generated script; the selected step's lines are highlighted |
 | Messages (bottom, tab) | errors of failing steps (click: go to the step), loads, exports, log |
-| Plot (bottom, tab) | plots of the selected step (line, scatter, histogram, box, heatmap; extra `plots`), saved with the step; "Renderer": pyqtgraph or fastplotlib on the GPU (extra `gpuplots`) |
+| Plot (bottom, tab) | plots of the selected step (line, scatter, histogram, box, heatmap; extra `plots`), saved with the step; "Renderer": pyqtgraph, or the experimental fastplotlib on the GPU (extra `gpuplots`) |
 | Groups (bottom, tab) | the groups of the selected step by key columns and / or time windows (1h, 1D, …): rows, start, end, duration, statistics of a column and its correlation with another column per group; the selected groups' rows are marked in the data view; keep / drop / extract the selected groups as steps (also without the key columns), apply a recipe per group, filter groups (also by a condition such as `size > 10 and x_mean < 3`), calculate per group (mean, rank, cumulative sum, …) or get a correlation matrix per group |
 | Console (bottom, tab) | IPython in its own process (extra `console`): "Send step" gives the table as `df`, "Add as step" turns console code into a step |
 | Status bar | memory: frame cache / budget and process memory (RSS); click for the cached steps and "Free memory" |
