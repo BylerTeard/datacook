@@ -27,6 +27,10 @@ Event and threading contract (the app's views build on this):
   `request(node_id)` runs it on the session's executor and returns a `Request` (a future
   with cooperative cancellation: checked between steps of a chain, an op that already runs
   finishes first).
+- **Negative zeros.** No table of a session has -0.0 in a float column (`_apply` makes it 0.0:
+  Arrow takes the two for different keys). A step that gave some, whatever its op, is marked
+  when it is computed (`OpRecord.zeros`, CHANGED before MATERIALIZED, same generation), and its
+  code does the same (`codegen.ZEROS_CODE`). A preview is not a step: it only gets the values.
 - **Changed files.** A reader's table that left the cache is read again when a step needs it.
   If the file is another one by then (size, modification time), the reader and its descendants
   are invalidated first, as if they had been edited (INVALIDATED, on the thread that
@@ -62,7 +66,7 @@ Event and threading contract (the app's views build on this):
   `drop_evaluated()` releases it (preview closed, "Free memory").
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
 import os
 import threading
@@ -219,6 +223,8 @@ class _Evaluated:
     record: OpRecord
     parents: tuple[str, ...]
     generations: tuple[int, ...]
+    zeros: bool
+    """See `OpRecord.zeros`."""
 
 
 @dataclass(slots=True)
@@ -796,7 +802,7 @@ class Session:
         completed = False
         try:
             try:
-                frame = self._compute(node, token, check_files=check_files)
+                frame, zeros = self._compute(node, token, check_files=check_files)
                 # measure outside the lock (walks every column / buffer)
                 buffers = frames.buffers(frame)
                 summary = frames.summary(frame, buffers)
@@ -821,6 +827,7 @@ class Session:
                 completed = True
                 raise
             evicted: list[str] = []
+            marked = False
             with self._lock:
                 # cache the result *before* waiters wake up, in one locked section with
                 # releasing the in-flight entry, so nobody sees neither and computes again
@@ -829,10 +836,16 @@ class Session:
                     evicted = self._cache.put(node_id, node.generation, frame, buffers)
                     self._summaries[node_id] = (node.generation, summary)
                     self._errors.pop(node_id, None)
+                    current = self._nodes[node_id]  # `node`, or renamed meanwhile
+                    if marked := current.record.zeros != zeros:
+                        record = replace(current.record, zeros=zeros)
+                        self._nodes[node_id] = current.evolve(record=record)
                 inflight.frame = frame
                 self._release(node_id, inflight)
             inflight.done.set()
             completed = True
+            if marked:
+                self._emit(Event(EventKind.CHANGED, (node_id,), node.generation))
             if fresh:
                 self._emit(Event(EventKind.MATERIALIZED, (node_id,), node.generation))
             self._emit_evicted(evicted)
@@ -841,7 +854,10 @@ class Session:
             if not completed:
                 self._abandon(node_id, inflight)
 
-    def _compute(self, node: Node, token: _Token | None, *, check_files: bool = True) -> Frame:
+    def _compute(
+        self, node: Node, token: _Token | None, *, check_files: bool = True
+    ) -> tuple[Frame, bool]:
+        """The node's frame, and whether the op gave -0.0 (as `_apply`)."""
         self._check_blocked(node, node.record)
         if (kept := self._take_evaluated(node)) is not None:
             return kept
@@ -854,7 +870,7 @@ class Session:
             self._check_outdated({node.id: node.generation})
         return self._apply(node.record, inputs)
 
-    def _read(self, node: Node, *, check_files: bool) -> Frame:
+    def _read(self, node: Node, *, check_files: bool) -> tuple[Frame, bool]:
         """The table of a reader (any op without inputs), if its file is the one it was."""
         state = _file_state(node.record)
         outdated: list[str] = []
@@ -875,12 +891,12 @@ class Session:
             logger.info("the file of step %s changed: reading it again", node.id)
             self._emit(Event(EventKind.INVALIDATED, tuple(outdated), generation))
             raise _FileChanged
-        frame = self._apply(node.record, ())
+        result = self._apply(node.record, ())
         if state is not None:
             with self._lock:
                 if self._is_current(node):
                     self._files[node.id] = (node.generation, state)
-        return frame
+        return result
 
     def _check_outdated(self, generations: Mapping[str, int]) -> None:
         """Raise if a file changed since the nodes had these `generations`."""
@@ -904,30 +920,35 @@ class Session:
         if self._inflight.get(node_id) is inflight:
             del self._inflight[node_id]
 
-    def _apply(self, record: OpRecord, inputs: Sequence[Frame]) -> Frame:
+    def _apply(self, record: OpRecord, inputs: Sequence[Frame]) -> tuple[Frame, bool]:
+        """The op's result with 0.0 for -0.0, and whether it had any (`OpRecord.zeros`)."""
         op = self.registry[record.op_id]
         args = [frames.ensure_backend(f, op.backend) for f in inputs]
         try:
-            return op.apply(record.params, *args)
+            frame = op.apply(record.params, *args)
         except OpError:
             raise
         except Exception as e:
-            reason = frames.long_integer_hint(e, args) or f"{type(e).__name__}: {e}"
+            reason = frames.error_hint(e, args) or f"{type(e).__name__}: {e}"
             raise OpError(f"{op.id}: {reason}") from e
+        changed = frames.without_negative_zeros(frame, args)
+        return (frame, False) if changed is None else (changed, True)
 
     def _apply_head(self, record: OpRecord, inputs: Sequence[Frame], n: int) -> Frame | None:
         """The op's first `n` rows via `Op.apply_head`; None: compute the full op."""
         op = self.registry[record.op_id]
         args = [frames.ensure_backend(f, op.backend) for f in inputs]
         try:
-            return op.apply_head(record.params, n, *args)
+            head = op.apply_head(record.params, n, *args)
         except OpError:
             raise
         except Exception as e:
-            reason = frames.long_integer_hint(e, args) or f"{type(e).__name__}: {e}"
+            reason = frames.error_hint(e, args) or f"{type(e).__name__}: {e}"
             raise OpError(f"{op.id}: {reason}") from e
+        changed = frames.without_negative_zeros(head, args) if head is not None else None
+        return head if changed is None else changed
 
-    def _take_evaluated(self, node: Node) -> Frame | None:
+    def _take_evaluated(self, node: Node) -> tuple[Frame, bool] | None:
         """The kept preview result if it was computed for exactly this node's inputs."""
         with self._lock:
             kept = self._evaluated
@@ -939,10 +960,16 @@ class Session:
             frame = self._cache.get(_EVALUATED, 0) if generations == kept.generations else None
             self._evaluated = None
             self._cache.discard(_EVALUATED)
-            return frame
+            return None if frame is None else (frame, kept.zeros)
 
     def _keep_evaluated(
-        self, record: OpRecord, parents: Sequence[str], generations: Mapping[str, int], frame: Frame
+        self,
+        record: OpRecord,
+        parents: Sequence[str],
+        generations: Mapping[str, int],
+        frame: Frame,
+        *,
+        zeros: bool,
     ) -> None:
         """Keep a preview's full result for its commit, if it fits without evicting."""
         if not parents or len(generations) != len(set(parents)):
@@ -958,7 +985,7 @@ class Session:
             if current != expected:
                 return  # a parent changed while the op ran: the result is already stale
             self._cache.put(_EVALUATED, 0, frame, buffers)
-            self._evaluated = _Evaluated(record, tuple(parents), expected)
+            self._evaluated = _Evaluated(record, tuple(parents), expected, zeros)
 
     def request(self, node_id: str) -> Request:
         """Materialise on the executor; returns a cancellable handle."""
@@ -1000,9 +1027,9 @@ class Session:
         if head is not None and (part := self._apply_head(record, inputs, head)) is not None:
             self.drop_evaluated()  # an older full result is not this evaluation's
             return part  # a head only: never kept or reused as a node's full frame
-        result = self._apply(record, inputs)
+        result, zeros = self._apply(record, inputs)
         if token is None or not token.cancelled:
-            self._keep_evaluated(record, ids, generations, result)
+            self._keep_evaluated(record, ids, generations, result, zeros=zeros)
         if head is None:
             return result
         sliced = frames.window(result, 0, head)

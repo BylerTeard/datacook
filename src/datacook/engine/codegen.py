@@ -9,6 +9,10 @@ parent's first input (merge) or when the parent is named (named nodes keep their
 `unique=True` gives every step its own variable instead (no reuse along a chain), so each
 variable is assigned once: the cells of a notebook (`engine.notebooks`).
 
+A step whose result had -0.0 when the session computed it (`OpRecord.zeros`) ends in a line
+that turns it into 0.0 (`ZEROS_CODE`), as the session does. Others do not; neither does a step
+that was never computed.
+
 With `plots=True` each node's saved plots (`Node.plots`) follow its block as `# Plot: ...`
 blocks (`plots.plot_code`, on the variable that holds the node's frame right there), and
 the script ends with `plt.show()`. The parser skips these blocks.
@@ -32,6 +36,11 @@ if TYPE_CHECKING:
     from datacook.engine.registry import Registry
 
 MAIN_VAR = "df"
+
+ZEROS_CODE = '{0} = {0}.apply(lambda c: c.replace(-0.0, 0.0) if c.dtype.kind == "f" else c)'
+"""The last line of a step that gives -0.0 (`OpRecord.zeros`), on its variable: 0.0 instead.
+Float columns only: `replace` would turn a `False` in an object column into 0.0, and it refuses
+decimals. Column by column: two of them may have the same name."""
 
 
 def _closure(nodes: Mapping[str, Node], targets: Iterable[str]) -> set[str]:
@@ -149,6 +158,8 @@ def blocks(
         used.add(var)
         inputs = tuple(variables[p] for p in node.parents)
         code = op.to_code_block(node.record.params, inputs, var, used)
+        if node.record.zeros:
+            code += "\n" + ZEROS_CODE.format(var)
         result.append(Block(node.id, label(node, op), code, var, inputs))
         if plots:
             result.extend(

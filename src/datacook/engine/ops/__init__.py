@@ -25,7 +25,8 @@ def record_from_json(
     params = data.get("params", {})
     if isinstance(params, dict):  # else: refused by the model
         params = op.upgrade_params(params)
-    return OpRecord(op.id, op.Params.model_validate(params))
+    zeros = data.get("zeros") is True
+    return OpRecord(op.id, op.Params.model_validate(params), zeros)
 
 
 __all__ = [
