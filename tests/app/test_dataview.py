@@ -14,6 +14,7 @@ from datacook.app.state import SortSpec
 from datacook.app.widgets.floatdigits import digits_for
 from datacook.engine import OpError
 from datacook.engine.ops import rows, sources
+from datacook.engine.trust import CodeBlocked
 from tests.app.conftest import check_invariant, drain, frame
 
 
@@ -82,6 +83,63 @@ def test_slot_states_drive_the_overlay(
     go.click()
     assert app.state.current == root
     check_invariant(app)
+
+
+@pytest.mark.parametrize("ancestor", [False, True])
+def test_error_overlay_edits_the_failing_step(
+    view: DataView, app: AppController, fake: FakeSession, *, ancestor: bool
+) -> None:
+    root, current = _chain(app)
+    failing = root if ancestor else current
+    app.state.current = current
+    fake.fail(fake.pending(current)[0], OpError("bad input"), failing=failing)
+    drain(app)
+    retry = view.page.overlay.get_button("Retry")
+    assert retry is not None
+    retry.click()
+    fake.fail(fake.pending(current)[0], OpError("bad input"), failing=failing)
+    drain(app)
+
+    edit = view.page.overlay.get_button("Edit step…")
+    assert edit is not None
+    edit.click()
+    spec = app.preview.spec
+    assert spec is not None
+    assert spec.mode == "edit"
+    assert spec.target == failing
+    assert app.state.current == current
+
+    fake.fail(fake.pending_previews()[0], OpError("still invalid"))
+    drain(app)
+    assert view.page.key == "preview"
+    assert view.page.overlay.get_button("Edit step…") is None
+    check_invariant(app)
+
+
+def test_error_overlay_ignores_a_removed_step(
+    view: DataView, app: AppController, fake: FakeSession
+) -> None:
+    _, current = _chain(app)
+    app.state.current = current
+    fake.fail(fake.pending(current)[0], OpError("bad input"))
+    drain(app)
+    edit = view.page.overlay.get_button("Edit step…")
+    assert edit is not None
+    fake.remove(current)  # the bridge has not delivered the removal yet
+    edit.click()
+    assert app.preview.spec is None
+    drain(app)
+
+
+def test_blocked_step_offers_review_instead_of_editing(
+    view: DataView, app: AppController, fake: FakeSession
+) -> None:
+    _, current = _chain(app)
+    app.state.current = current
+    fake.fail(fake.pending(current)[0], CodeBlocked("not approved"))
+    drain(app)
+    assert view.page.overlay.get_button("Check code…") is not None
+    assert view.page.overlay.get_button("Edit step…") is None
 
 
 def test_display_switches_to_preview_page(view: DataView, app: AppController) -> None:
