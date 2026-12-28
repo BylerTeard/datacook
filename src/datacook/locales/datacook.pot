@@ -1096,6 +1096,25 @@ msgstr ""
 msgid "&Import notebook or script…"
 msgstr ""
 
+#: datacook/app/controllers/project.py:560
+#, python-brace-format
+msgid "Stopped exporting {names}"
+msgstr ""
+
+#: datacook/app/controllers/project.py:572
+msgid "Stop exports"
+msgstr ""
+
+#: datacook/app/controllers/project.py:584
+#, python-brace-format
+msgid "Still exporting: {names}"
+msgstr ""
+
+#: datacook/app/controllers/app.py:170
+#, python-brace-format
+msgid "The settings cannot be saved and are lost at the next start: {error}"
+msgstr ""
+
 #: datacook/app/docks/agentchat.py:57
 msgid ""
 "Chatting with an AI agent needs the extra 'agents':\n"
@@ -3657,6 +3676,19 @@ msgstr ""
 msgid "Sort groups"
 msgstr ""
 
+#: datacook/engine/ops/combine.py:160
+msgid ""
+"left_anti / right_anti: the rows of one table without a match in the other."
+msgstr ""
+
+#: datacook/engine/ops/combine.py:177
+msgid "Name of the indicator column"
+msgstr ""
+
+#: datacook/engine/ops/combine.py:178
+msgid "Empty: _merge"
+msgstr ""
+
 #: datacook/engine/ops/dates.py:23
 msgid "Convert to date / time"
 msgstr ""
@@ -5002,7 +5034,9 @@ msgid "Low-memory chunks"
 msgstr ""
 
 #: datacook/engine/ops/sources.py:643
-msgid "Disable to inspect full columns before inferring types (C parser)."
+msgid ""
+"Read large files faster, in parts: a column with text in only some of them "
+"then holds both numbers and text (C parser)."
 msgstr ""
 
 #: datacook/engine/ops/sources.py:648

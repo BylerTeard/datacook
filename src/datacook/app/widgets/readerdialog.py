@@ -27,6 +27,7 @@ from prettyqt.qt import QtCore, QtWidgets
 from datacook import i18n
 from datacook.app import style
 from datacook.app.widgets.columnchooser import form_factories
+from datacook.app.widgets.floatdigits import show_all_digits, viewer_model
 from datacook.app.widgets.paramsform import FileColumnsEditor, ParamsForm, SheetEditor
 from datacook.engine import Cancelled, OpRecord, probe
 from datacook.i18n import N_, _
@@ -231,6 +232,7 @@ class ReaderDialog(QtWidgets.QDialog):
 
         # --- right pane: table preview (+ raw file preview for text readers) -----------
         self.viewer = DataFrameViewer(sortable=False)
+        show_all_digits(viewer_model(self.viewer))
         self.preview_tabs: QtWidgets.QTabWidget | None = None
         self.raw_preview: QtWidgets.QPlainTextEdit | None = None
         self.raw_warning: InfoBar | None = None

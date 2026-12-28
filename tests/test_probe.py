@@ -1,5 +1,6 @@
 """Comprehensive tests for bounded file probing (`datacook.engine.probe`)."""
 
+import ast
 import bz2
 from compression import zstd
 import gzip
@@ -12,7 +13,8 @@ import zipfile
 import pandas as pd
 import pytest
 
-from datacook.engine.ops import sources
+from datacook.engine.ops import OpError, default_ops, sources
+from datacook.engine.parser import parse
 from datacook.engine.probe import (
     detect_csv,
     detect_encoding,
@@ -198,6 +200,39 @@ def test_detect_csv_full_width_comment_lines(
     assert detect_csv(path).skiprows == skiprows
 
 
+@pytest.mark.parametrize(
+    ("text", "skiprows", "columns", "rows"),
+    [
+        ("name,qty\n1,A,3\n2,B,4\n3,C,5\n", None, ["name", "qty"], 3),
+        ("Report\nname,qty\n1,A,3\n2,B,4\n", 1, ["name", "qty"], 2),
+        ("x\na,5\nb,6\n", None, ["x"], 2),
+        ("id,at\n2026-01-01 10:00:00,1,x\n2026-01-02 10:00:00,2,y\n", None, ["id", "at"], 2),
+        # titles
+        ("Report,2024Q1\nregion,units,rev\nN,1,2\nS,3,4\n", 1, ["region", "units", "rev"], 2),
+        ("Report,Sales\nregion,2023,2024\nN,1,2\nS,3,4\n", 1, ["region", "2023", "2024"], 2),
+        ("Report,Sales\n\n1,2,3\n4,5,6\n", 2, ["0", "1", "2"], 2),
+        ("Author,Bob\nTeam,Blue\n1,2,3\n4,5,6\n7,8,9\n", 2, ["0", "1", "2"], 3),
+        ("Report\n1,2\n4,5\n", 1, ["0", "1"], 2),
+    ],
+)
+def test_detect_csv_header_with_one_name_less_than_the_data(
+    tmp_path: pathlib.Path, text: str, skiprows: int | None, columns: list[str], rows: int
+) -> None:
+    path = tmp_path / "data.csv"
+    path.write_text(text, encoding="utf-8")
+    params = detected_params(detect_csv(path))
+    assert params["skiprows"] == skiprows
+    assert params["parse_dates"] is None
+    df = sources.ReadCsv.apply(sources.ReadCsv.Params(path=str(path), **params))
+    assert (list(df.columns), len(df)) == (columns, rows)
+
+
+def test_detect_csv_timestamps_right_of_an_unnamed_index(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "data.csv"
+    path.write_text("n,at\n1,A,2026-01-01 10:00:00\n2,B,2026-01-02 10:00:00\n", encoding="utf-8")
+    assert detect_csv(path).timestamp_columns == ("at",)
+
+
 def test_detect_csv_whitespace_and_skipinitialspace(tmp_path: pathlib.Path) -> None:
     ws = tmp_path / "aligned.txt"
     ws.write_text("x    y    z\n1    2    3\n4    5    6\n", encoding="utf-8")
@@ -300,13 +335,32 @@ def test_detect_csv_thousands_and_headerless_dates(tmp_path: pathlib.Path) -> No
             {"0": [1, 2, 3], "1": ["1", "Miete", "01.02.2024"], "2": [12.5, 1234.56, 7.0]},
             id="date-in-free-text-no-header",
         ),
+        pytest.param(
+            '"Tag\r\n(Buchung)";Betrag\r\n01.02.2024;1.234,56\r\n',
+            {"Tag\r\n(Buchung)": ["01.02.2024"], "Betrag": [1234.56]},
+            id="crlf-in-a-name",
+        ),
+        pytest.param(
+            ";;\n01.02.2024;x;1.234,56\n15.03.2024;y;2.345,00\n",
+            {
+                "Unnamed: 0": ["01.02.2024", "15.03.2024"],
+                "Unnamed: 1": ["x", "y"],
+                "Unnamed: 2": [1234.56, 2345.0],
+            },
+            id="empty-header-row",
+        ),
+        pytest.param(
+            "item;price\na;1.234,56\nb;0.000,00\nc;12,50\n",
+            {"item": ["a", "b", "c"], "price": [1234.56, 0.0, 12.5]},
+            id="zero-in-groups",
+        ),
     ],
 )
 def test_detect_csv_thousands_leaves_other_columns_alone(
     tmp_path: pathlib.Path, text: str, expected: dict[str, list[object]]
 ) -> None:
     path = tmp_path / "data.csv"
-    path.write_text(text, encoding="utf-8")
+    path.write_text(text, encoding="utf-8", newline="")
     params = sources.ReadCsv.Params(path=str(path), **detected_params(detect_csv(path)))
     assert sources.ReadCsv.apply(params).to_dict("list") == expected
 
@@ -345,6 +399,9 @@ def test_detect_csv_thousands_text_column_with_other_text(tmp_path: pathlib.Path
     [
         "1;1.5;12,50\n2;2;1.234,56\n",  # no header row
         "a;a;b\n01.02.2024;x;1.234,56\n;y;2.345,00\n",  # `a` twice
+        "a;a;b\n01.02.2024;x;1.234,56\n,5;y;2.345,00\n",  # also numbers for pandas
+        "a;a;b\n01.02.2024;x;1.234,56\n-inf;y;2.345,00\n",
+        "a;a;b\n01.02.2024;x;1.234,56\n#N/A N/A;y;2.345,00\n",
         "a;b\nx;01.02.2024;1.234,56\n",  # the first column is the index
         "host;price\n10.0.0.1;12,50\n10.100.100.200;9,99\n",  # not needed for the prices
         "weight;price\n0.500;12,50\n1.250;9,99\n",  # no grouped number starts with 0
@@ -441,6 +498,109 @@ def test_detect_excel_sheets_preamble_and_headerless(tmp_path: pathlib.Path) -> 
     assert d_xls.sheet_names == ("Report", "RawNumbers")
 
 
+@pytest.mark.parametrize(
+    ("top", "skiprows"),
+    [
+        ([["id", "name"]], None),
+        ([["Report"], ["id", "name"]], 1),
+        ([["Report", "2024Q1"], ["id", "name", "price", "code"]], 1),
+        ([["Report", "Sales"], ["id", 2023, 2024, 2025]], 1),
+    ],
+)
+def test_detect_excel_header_with_blank_cells(
+    tmp_path: pathlib.Path, top: list[list[object]], skiprows: int | None
+) -> None:
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    for row in (*top, [1, "x", 2.5, "p"], [2, "y", 3.5, "q"], [3, "z", 4.5, "r"]):
+        ws.append(row)
+    path = tmp_path / "book.xlsx"
+    wb.save(path)
+    detected = detect_excel(path)
+    assert (detected.skiprows, detected.header) == (skiprows, 0)
+    df = pd.read_excel(path, skiprows=detected.skiprows)
+    assert (df.columns[0], len(df)) == ("id", 3)
+
+
+def _book(path: pathlib.Path, *rows: list[object]) -> str:
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    for row in rows:
+        ws.append(row)
+    wb.save(path)
+    return str(path)
+
+
+@pytest.mark.parametrize("header", [["id", "ok", "n", "t"], None])
+def test_excel_columns_with_a_number_first_and_text_later(
+    tmp_path: pathlib.Path, header: list[object] | None
+) -> None:
+    rows: list[list[object]] = [
+        [7, True, 1, "x"],
+        ["n/a?", "maybe", "NA", 5],
+        [None, None, "3", 6],
+        ["007", False, 4, 7],
+    ]
+    path = _book(tmp_path / "book.xlsx", *([header] if header else []), *rows)
+    names = [str(name) for name in header or range(4)]
+    params = detected_params(detect_excel(path)) | {"header": 0 if header else None}
+    if header is None:  # `x` in the first row: the detection takes it for the header
+        assert params["dtype"] is None
+        params["dtype"] = {"0": "str", "1": "string"}
+    else:
+        assert params["dtype"] == {"id": "string", "ok": "string"}
+    record = sources.ReadExcel.record(path=path, **params)
+    code = sources.ReadExcel.to_code(record.params, (), "df")
+    assert [step.record for step in parse(code, default_ops()).steps] == [record]
+    df = sources.ReadExcel.apply(record.params)
+    namespace = {"pd": pd}
+    exec(code, namespace)
+    pd.testing.assert_frame_equal(namespace["df"], df)
+    assert [str(dtype) for dtype in df.dtypes] == [
+        "string[pyarrow]", "string[pyarrow]", "int64[pyarrow]", "string[pyarrow]"
+    ]  # fmt: skip
+    assert list(df.columns) == names
+    assert df[names[0]].dropna().tolist() == ["7", "n/a?", "007"]
+
+
+def test_excel_error_names_the_columns_with_numbers_and_text(tmp_path: pathlib.Path) -> None:
+    path = _book(tmp_path / "book.xlsx", ["id", "n"], [7, 1], ["n/a?", 2])
+    with pytest.raises(OpError, match=r'Column types: \{"id": "string"\}'):
+        sources.ReadExcel.apply(sources.ReadExcel.Params(path=path))
+
+
+def test_excel_columns_with_a_number_as_header(tmp_path: pathlib.Path) -> None:
+    """No type can be given for them, so the error must not ask for one."""
+    path = _book(tmp_path / "book.xlsx", [2023, "n"], [7, 1], ["n/a?", 2])
+    with pytest.raises(OpError, match=r"text: 2023\. .* set the column names"):
+        sources.ReadExcel.apply(sources.ReadExcel.Params(path=path))
+    params = sources.ReadExcel.Params(path=path, names=["2023", "n"], dtype={"2023": "string"})
+    assert sources.ReadExcel.apply(params)["2023"].tolist() == ["7", "n/a?"]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        'converters={"id": str}',  # without PyArrow: another type than `dtype` gives
+        'dtype_backend="pyarrow", converters={"id": int}',
+        'dtype_backend="pyarrow", converters={0: str}',
+        'dtype_backend="pyarrow", converters={"id": str}, dtype="string"',
+        'dtype_backend="pyarrow", converters={"id": str}, dtype={"id": "Int64"}',
+        'dtype_backend="pyarrow", header=None, converters={0: str}, dtype={"0": "Int64"}',
+        'dtype_backend="pyarrow", header=None, converters={"0": str}',  # pandas ignores it
+    ],
+)
+def test_other_excel_converters_are_not_the_op(options: str) -> None:
+    statement = ast.parse(f'df = pd.read_excel("a.xlsx", {options})').body[0]
+    assert sources.ReadExcel.from_code(statement, {}) is None
+
+
 # --- Parquet, Feather, SQLite probing ----------------------------------------------------
 
 
@@ -528,6 +688,24 @@ def test_detect_csv_timestamp_columns(tmp_path: pathlib.Path) -> None:
     assert detected.timestamp_columns == ("ts", "iso")
     df = pd.read_csv(path, parse_dates=list(detected.timestamp_columns))
     assert all(pd.api.types.is_datetime64_any_dtype(df[c]) for c in ("ts", "iso"))
+
+
+@pytest.mark.parametrize(
+    ("text", "name"),
+    [
+        ('"start"  "a b"\n' + "2026-01-01T10:00:00  1\n" * 12, "start"),
+        ('"start\r\ntime";n\r\n2026-01-01 10:00:00;1\r\n', "start\r\ntime"),
+    ],
+)
+def test_detect_csv_names_in_quotes_are_those_of_pandas(
+    tmp_path: pathlib.Path, text: str, name: str
+) -> None:
+    path = tmp_path / "data.csv"
+    path.write_text(text, encoding="utf-8", newline="")
+    params = detected_params(detect_csv(path))
+    assert params["parse_dates"] == [name]
+    df = sources.ReadCsv.apply(sources.ReadCsv.Params(path=str(path), **params))
+    assert df[name].iloc[0] == pd.Timestamp("2026-01-01 10:00")
 
 
 def test_detect_csv_timestamp_columns_need_one_shape_and_a_header(tmp_path: pathlib.Path) -> None:

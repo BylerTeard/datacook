@@ -17,7 +17,7 @@ import itertools
 import math
 import pathlib
 import re
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 lazy import bz2
 lazy from compression import zstd
 lazy import csv
@@ -34,6 +34,10 @@ lazy import pandas as pd
 lazy import pyarrow as pa
 lazy from pyarrow import ipc
 lazy import pyarrow.parquet as pq
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 
 SAMPLE_BYTES = 65_536
@@ -81,8 +85,8 @@ _ISO_DATE_RE = re.compile(
 _ISO_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?Z?$")
 """A timestamp pandas parses the same way everywhere: ISO-8601 date and time, no offset."""
 _NA_MARKERS = frozenset({
-    "", "#N/A", "#NA", "-NaN", "-nan", "<NA>", "N/A", "NA", "NULL", "NaN", "None", "n/a",
-    "nan", "null",
+    "", "#N/A", "#N/A N/A", "#NA", "-1.#IND", "-1.#QNAN", "-NaN", "-nan", "1.#IND", "1.#QNAN",
+    "<NA>", "N/A", "NA", "NULL", "NaN", "None", "n/a", "nan", "null",
 })  # fmt: skip
 _BOOL_VALUES = frozenset({"true", "false"})
 _EXCEL_SEP_RE = re.compile(r"^sep=(.)$", re.IGNORECASE)
@@ -138,6 +142,8 @@ class ExcelDetection:
     header: int | None = 0
     skiprows: int | None = None
     engine: Literal["openpyxl", "calamine", "xlrd", "pyxlsb", "odf"] | None = None
+    text_columns: tuple[str, ...] = ()
+    """Columns with a number first and text further down (`number_then_text`): as text."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -316,10 +322,13 @@ def _parse_csv_rows(
 ) -> list[list[str]]:
     if sep == r"\s+":
         rows: list[list[str]] = []
+        quote = re.escape(quotechar)
+        token = re.compile(rf"{quote}((?:[^{quote}]|{quote}{quote})*){quote}(?!\S)|(\S+)")
         for line in text.splitlines():
-            stripped = line.strip()
-            if stripped:
-                rows.append(re.split(r"\s+", stripped))
+            if line.strip():
+                found = token.finditer(line)
+                doubled = quotechar * 2
+                rows.append([m[2] or m[1].replace(doubled, quotechar) for m in found])
                 if len(rows) >= limit:
                     break
         return rows
@@ -528,6 +537,7 @@ def _detect_skiprows(  # noqa: PLR0911
     if len(raw_lines) < 3 or sep == r"\s+":  # noqa: PLR2004
         return None
     line_cols: list[tuple[int, int]] = []  # (physical_line_index, col_count)
+    cells: dict[int, list[str]] = {}
     for idx, line in enumerate(raw_lines[:SAMPLE_LINES]):
         if not line.strip():
             continue
@@ -541,6 +551,7 @@ def _detect_skiprows(  # noqa: PLR0911
         )
         if parsed:
             line_cols.append((idx, len(parsed[0])))
+            cells[idx] = parsed[0]
     if len(line_cols) < 3:  # noqa: PLR2004
         return None
     counts = [c for _idx, c in line_cols]
@@ -564,6 +575,16 @@ def _detect_skiprows(  # noqa: PLR0911
             line = raw_lines[phys_idx]
             if line.count(quotechar) % 2 == 1:
                 return None
+        # A header line of its own width: pandas takes the unnamed first column as the index.
+        header_idx, width = preamble[-1]
+        if (
+            width == mode_cols - 1
+            and table[0][0] == header_idx + 1
+            and all(c < width for _idx, c in preamble[:-1])
+            and all(cell.strip() for cell in cells[header_idx])
+            and _is_narrow_header(cells[header_idx], [cells[idx] for idx, _c in table])
+        ):
+            return header_idx or None
         return table[0][0]
     return None
 
@@ -709,10 +730,13 @@ def _check_thousands(
     """
     sep, point = re.escape(thousands), re.escape(decimal)
     tail = rf"(?:{point}\d*)?(?:[eE][+-]?\d+)?"
-    number = re.compile(rf"[+-]?\d+{tail}")
+    number = re.compile(
+        rf"[+-]?(?:\d+{tail}|{point}\d+(?:[eE][+-]?\d+)?|inf|infinity)", re.IGNORECASE
+    )
     group = r"\d{2,3}" if thousands == "," else r"\d{3}"  # also Indian lakhs: 12,34,567
-    # `0.00` is 0 with and without the separator
-    grouped = re.compile(rf"[+-]?(?:[1-9]\d{{0,2}}(?:{sep}{group})*{sep}\d{{3}}{tail}|0{sep}00+)")
+    # `0.00` is 0 with and without the separator, and so is `0.000,00`
+    zeros = rf"0{sep}00+|0(?:{sep}000)+{point}0*"
+    grouped = re.compile(rf"[+-]?(?:[1-9]\d{{0,2}}(?:{sep}{group})*{sep}\d{{3}}{tail}|{zeros})")
     data = rows if header is None else rows[1:]
     names = [name or f"Unnamed: {i}" for i, name in enumerate(rows[0])]  # as pandas names them
     if header is None or any(len(row) > len(names) for row in data):
@@ -740,6 +764,45 @@ def _is_data_like_cell(cell: str) -> bool:
     return bool(_NUMERIC_RE.match(val) or _ISO_DATE_RE.match(val) or val.lower() in _BOOL_VALUES)
 
 
+def _cell_kind(cell: Any) -> str | None:
+    """`"year"`, `"number"`, `"bool"` or `"date"` of a data-like cell, else None."""
+    if not _cell_is_data_value(cell):
+        return None
+    text = str(cell).strip()
+    if text.lower() in _BOOL_VALUES:
+        return "bool"
+    if not isinstance(cell, (int, float)) and not _NUMERIC_RE.match(text):
+        return "date"
+    return "year" if re.fullmatch(r"(?:19|20)\d\d", text) else "number"
+
+
+def _is_narrow_header(header: list[Any], rows: list[list[Any]]) -> bool:
+    """Whether a line with fewer cells than the `rows` right below it holds their names.
+
+    Else it is a title or metadata line. The names are unique and no values, and the first
+    row is data: it has a number, a date or true / false in a column that goes on like that
+    (not so the years or months of a header row above other values). One name alone counts
+    only if the first row would be taken for the header otherwise.
+    """
+    names = [str(v).strip() for v in header if not _cell_is_empty(v)]
+    first, *others = rows
+    if (
+        not names
+        or len(set(names)) < len(names)
+        or any(_cell_is_data_value(v) for v in header)
+        or (len(names) == 1 and all(_cell_is_data_value(v) for v in first))
+    ):
+        return False
+    for i, cell in enumerate(first):
+        if (kind := _cell_kind(cell)) is None:
+            continue
+        below = next((row[i] for row in others if i < len(row) and not _cell_is_empty(row[i])), "")
+        goes_on = _cell_kind(below) == kind or (kind == "number" and _cell_kind(below) == "year")
+        if goes_on or _cell_is_empty(below):
+            return True
+    return False
+
+
 def _detect_header(rows: list[list[str]]) -> int | Literal["infer"] | None:
     """Return `None` only when row 0 is unmistakably data values rather than column names."""
     if len(rows) < 2:  # noqa: PLR2004
@@ -764,8 +827,10 @@ def _detect_timestamp_columns(rows: list[list[str]], header: int | str | None) -
     names = rows[0]
     if len(set(names)) < len(names):
         return ()
+    # one name less than the data has columns: the first column is the index
+    offset = int(max(map(len, rows[1:])) == len(names) + 1)
     found = []
-    for i, name in enumerate(names):
+    for i, name in enumerate(names, offset):
         values = [r[i].strip() for r in rows[1:] if i < len(r)]
         values = [v for v in values if v not in _NA_MARKERS]
         if not name.strip() or not values:
@@ -882,6 +947,12 @@ def detect_csv(
         doublequote=doublequote,
         skipinitialspace=skipinitialspace,
     )
+
+    first = next((line for line in active_lines if line.strip(" ")), "")
+    if len(sep) == 1 and sep in first and not first.replace(sep, "").strip():
+        rows.insert(0, first.split(sep))  # `;;`: pandas takes it as a header without names
+    if rows and "\r\n" in text and not re.search(r"(?<!\r)\n", text):
+        rows[0] = [name.replace("\n", "\r\n") for name in rows[0]]  # inside quotes, as in the file
 
     index_col: Literal[False] | None = None
     if _detect_trailing_delimiter(rows):
@@ -1255,6 +1326,18 @@ def _analyze_sheet_rows(rows: list[list[Any]]) -> tuple[int | None, int | None]:
                         and not any(_cell_is_data_value(v) for v in p_cells)
                     ):
                         is_sparse_header = True
+                p_idx, p_row, p_w = preamble[-1]
+                if (
+                    not is_sparse_header
+                    and p_w >= 2  # noqa: PLR2004
+                    and table[0][0] == p_idx + 1
+                    and all(w < p_w for _i, _r, w in preamble[:-1])
+                    and _is_narrow_header(p_row, [r for _i, r, _w in table])
+                ):
+                    # more columns without a name: the title lines above it are skipped
+                    is_sparse_header = True
+                    first_row_idx, first_row = p_idx, p_row
+                    indexed = indexed[start_pos - 1 :]
                 if (
                     not is_sparse_header
                     and len(table) >= 2  # noqa: PLR2004
@@ -1275,6 +1358,41 @@ def _analyze_sheet_rows(rows: list[list[Any]]) -> tuple[int | None, int | None]:
     ):
         return skiprows, None
     return skiprows, 0
+
+
+def number_then_text(values: Iterable[Any]) -> bool:
+    """Whether a column starts with a whole number or bool and has text or dates further down.
+
+    pandas cannot turn such a column into an Arrow one (with the text first it can).
+    """
+    first, *others = itertools.chain(values, [None, None])
+    whole = isinstance(first, int) or (isinstance(first, float) and first.is_integer())
+    return whole and any(
+        not isinstance(v, (int, float))
+        and not _cell_is_empty(v)
+        and not (isinstance(v, str) and (v in _NA_MARKERS or _NUMERIC_RE.match(v.strip())))
+        for v in others
+    )
+
+
+def _sheet_text_columns(
+    rows: list[list[Any]], skiprows: int | None, header: int | None
+) -> tuple[str, ...]:
+    """The columns of the sampled rows to read as text (`number_then_text`), by their names."""
+    table = [row for row in rows[skiprows or 0 :] if any(not _cell_is_empty(v) for v in row)]
+    if not table:
+        return ()
+    names: list[Any] = [str(i) for i in range(len(table[0]))]
+    if header is not None:
+        names, *table = table
+    return tuple(
+        name
+        for i, name in enumerate(names)
+        if isinstance(name, str)
+        and name.strip()
+        and names.count(name) == 1
+        and number_then_text(row[i] if i < len(row) else None for row in table)
+    )
 
 
 def detect_excel(  # noqa: PLR0911
@@ -1323,6 +1441,7 @@ def detect_excel(  # noqa: PLR0911
                 header=header,
                 skiprows=skiprows,
                 engine=engine,
+                text_columns=_sheet_text_columns(rows, skiprows, header),
             )
         except Exception:  # noqa: BLE001
             pass
@@ -1348,6 +1467,7 @@ def detect_excel(  # noqa: PLR0911
             header=header,
             skiprows=skiprows,
             engine=engine,
+            text_columns=_sheet_text_columns(rows, skiprows, header),
         )
     except Exception:  # noqa: BLE001
         return ExcelDetection(sheet_name=sheet_name, engine=engine)
@@ -1492,6 +1612,7 @@ def detected_params(detection: object) -> dict[str, Any]:
                 "header": detection.header,
                 "skiprows": detection.skiprows,
                 "engine": detection.engine,
+                "dtype": dict.fromkeys(detection.text_columns, "string") or None,
             }
         case TabularFileDetection():
             return {

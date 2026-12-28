@@ -27,6 +27,10 @@ Event and threading contract (the app's views build on this):
   `request(node_id)` runs it on the session's executor and returns a `Request` (a future
   with cooperative cancellation: checked between steps of a chain, an op that already runs
   finishes first).
+- **Changed files.** A reader's table that left the cache is read again when a step needs it.
+  If the file is another one by then (size, modification time), the reader and its descendants
+  are invalidated first, as if they had been edited (INVALIDATED, on the thread that
+  computes), so results never mix two versions of a file.
 - **Code from files.** `block_code(ids)` keeps steps whose code the user has not approved
   from running (`engine.trust`): computing them, the steps after them or a preview of their
   record raises `trust.CodeBlocked` (an `OpError`, recorded and sent as ERROR like any
@@ -64,6 +68,7 @@ import os
 import threading
 from typing import TYPE_CHECKING, Any, Self
 lazy import concurrent.futures
+lazy import pathlib
 
 from datacook.engine.events import Event, EventKind
 lazy from datacook.engine import codegen, frames, node as node_mod, parser, restructure, trust
@@ -88,6 +93,24 @@ type Callback = Callable[[Event], Any]
 
 class Cancelled(Exception):  # noqa: N818
     """A request was cancelled."""
+
+
+class _FileChanged(Exception):  # noqa: N818
+    """A reader's file changed since the step or its inputs were computed: start again."""
+
+
+_FILE_RETRIES = 3
+"""How often a computation starts again for a file that keeps changing (a growing log)."""
+
+
+def _file_state(record: OpRecord) -> tuple[int, int] | None:
+    """Size and modification time of the file a record reads; None: no file, or not there."""
+    path = getattr(record.params, "path", None)
+    try:
+        found = pathlib.Path(path).stat() if isinstance(path, str) else None
+    except OSError, ValueError:
+        return None
+    return (found.st_size, found.st_mtime_ns) if found is not None else None
 
 
 def default_budget() -> int:
@@ -261,6 +284,10 @@ class Session:
         self._errors: dict[str, tuple[int, BaseException]] = {}
         self._inflight: dict[str, _Inflight] = {}
         self._evaluated: _Evaluated | None = None
+        self._files: dict[str, tuple[int, tuple[int, int]]] = {}
+        """Reader -> the generation it was read for, and the file's state then."""
+        self._outdated: dict[str, int] = {}
+        """Node -> its last generation that ended because a file changed."""
         self._blocked: dict[str, OpRecord] = {}  # node id -> the record whose code waits
         self._generation = 0  # session-wide counter, see `_next_generation`
         self._callbacks: tuple[Callback, ...] = ()
@@ -498,6 +525,8 @@ class Session:
                 self._cache.discard(nid)
                 self._summaries.pop(nid, None)
                 self._errors.pop(nid, None)
+                self._files.pop(nid, None)
+                self._outdated.pop(nid, None)
         self._emit(Event(EventKind.REMOVED, removed))
         return removed
 
@@ -730,6 +759,17 @@ class Session:
         return self._materialize(node_id, None)
 
     def _materialize(self, node_id: str, token: _Token | None) -> Frame:
+        for _attempt in range(_FILE_RETRIES):
+            try:
+                return self._materialize_once(node_id, token)
+            except _FileChanged:
+                if token is not None:
+                    token.check()
+        return self._materialize_once(node_id, token, check_files=False)
+
+    def _materialize_once(
+        self, node_id: str, token: _Token | None, *, check_files: bool = True
+    ) -> Frame:
         while True:
             with self._lock:
                 node = self._nodes[node_id]
@@ -756,11 +796,11 @@ class Session:
         completed = False
         try:
             try:
-                frame = self._compute(node, token)
+                frame = self._compute(node, token, check_files=check_files)
                 # measure outside the lock (walks every column / buffer)
                 buffers = frames.buffers(frame)
                 summary = frames.summary(frame, buffers)
-            except Cancelled:
+            except Cancelled, _FileChanged:
                 self._abandon(node_id, inflight)
                 completed = True
                 raise
@@ -801,14 +841,52 @@ class Session:
             if not completed:
                 self._abandon(node_id, inflight)
 
-    def _compute(self, node: Node, token: _Token | None) -> Frame:
+    def _compute(self, node: Node, token: _Token | None, *, check_files: bool = True) -> Frame:
         self._check_blocked(node, node.record)
         if (kept := self._take_evaluated(node)) is not None:
             return kept
+        if not node.parents:
+            return self._read(node, check_files=check_files)
         inputs = [self._materialize(p, token) for p in node.parents]
         if token is not None:
             token.check()
+        if check_files:
+            self._check_outdated({node.id: node.generation})
         return self._apply(node.record, inputs)
+
+    def _read(self, node: Node, *, check_files: bool) -> Frame:
+        """The table of a reader (any op without inputs), if its file is the one it was."""
+        state = _file_state(node.record)
+        outdated: list[str] = []
+        with self._lock:
+            generation, before = self._files.get(node.id, (-1, None))
+            if (
+                check_files
+                and state is not None
+                and state != before
+                and generation == node.generation
+                and self._is_current(node)
+            ):
+                outdated = [node.id, *self._descendants(node.id)]
+                self._outdated.update({nid: self._nodes[nid].generation for nid in outdated})
+                self._invalidate(outdated)
+                generation = self._nodes[node.id].generation
+        if outdated:
+            logger.info("the file of step %s changed: reading it again", node.id)
+            self._emit(Event(EventKind.INVALIDATED, tuple(outdated), generation))
+            raise _FileChanged
+        frame = self._apply(node.record, ())
+        if state is not None:
+            with self._lock:
+                if self._is_current(node):
+                    self._files[node.id] = (node.generation, state)
+        return frame
+
+    def _check_outdated(self, generations: Mapping[str, int]) -> None:
+        """Raise if a file changed since the nodes had these `generations`."""
+        with self._lock:
+            if any(self._outdated.get(nid, -1) >= g for nid, g in generations.items()):
+                raise _FileChanged
 
     def _is_current(self, node: Node) -> bool:
         if self._closed:
@@ -834,7 +912,8 @@ class Session:
         except OpError:
             raise
         except Exception as e:
-            raise OpError(f"{op.id}: {type(e).__name__}: {e}") from e
+            reason = frames.long_integer_hint(e, args) or f"{type(e).__name__}: {e}"
+            raise OpError(f"{op.id}: {reason}") from e
 
     def _apply_head(self, record: OpRecord, inputs: Sequence[Frame], n: int) -> Frame | None:
         """The op's first `n` rows via `Op.apply_head`; None: compute the full op."""
@@ -845,7 +924,8 @@ class Session:
         except OpError:
             raise
         except Exception as e:
-            raise OpError(f"{op.id}: {type(e).__name__}: {e}") from e
+            reason = frames.long_integer_hint(e, args) or f"{type(e).__name__}: {e}"
+            raise OpError(f"{op.id}: {reason}") from e
 
     def _take_evaluated(self, node: Node) -> Frame | None:
         """The kept preview result if it was computed for exactly this node's inputs."""
@@ -907,8 +987,14 @@ class Session:
     ) -> Frame:
         ids = [p if isinstance(p, str) else p.id for p in parents]
         self._check_blocked(None, record)
-        generations = self.generations(ids)  # before the inputs: see `_keep_evaluated`
-        inputs = [self._materialize(p, token) for p in ids]
+        for _attempt in range(_FILE_RETRIES):
+            generations = self.generations(ids)  # before the inputs: see `_keep_evaluated`
+            inputs = [self._materialize(p, token) for p in ids]
+            try:
+                self._check_outdated(generations)
+                break
+            except _FileChanged:
+                continue
         if token is not None:
             token.check()
         if head is not None and (part := self._apply_head(record, inputs, head)) is not None:

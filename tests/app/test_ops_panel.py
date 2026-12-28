@@ -14,13 +14,13 @@ from prettyqt.qt import QtCore, QtTest, QtWidgets
 import pytest
 
 from datacook import i18n
-from datacook.app.actions import CATEGORY_ORDER, RECENT_LIMIT
+from datacook.app.actions import CATEGORY_ORDER
 from datacook.app.controllers.project import ProjectController
 from datacook.app.docks.dataview import DataView
 from datacook.app.docks.params import ParamsPanel
 from datacook.app.docks.schema import SchemaWidget
 from datacook.app.mainwindow import MainWindow
-from datacook.app.settings import AppSettings
+from datacook.app.settings import MAX_RECENT_OPS, AppSettings
 from datacook.app.widgets.columnchooser import ColumnChooser
 from datacook.engine.ops import missing, rows, sources
 from tests.app.conftest import drain
@@ -429,9 +429,9 @@ def test_recently_used_is_recorded_and_persisted(
     drain(app)
     assert app.state.settings.recent_ops == (rows.Tail.id, rows.Head.id)
     assert window.op_actions is not None
-    for op_id in list(app.session.registry.ids())[: RECENT_LIMIT + 2]:
+    for op_id in list(app.session.registry.ids())[: MAX_RECENT_OPS + 2]:
         window.op_actions.record_recent(op_id)
-    assert len(app.state.settings.recent_ops) == RECENT_LIMIT
+    assert len(app.state.settings.recent_ops) == MAX_RECENT_OPS
     # a recent row starts the op like its category row
     recent = app.state.settings.recent_ops
     item = browser.item_row(recent[0], RECENT_ID)

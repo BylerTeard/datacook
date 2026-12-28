@@ -18,15 +18,19 @@ from datacook.engine.formats import FormatRegistry
 from datacook.engine.ops import (
     OpRecord,
     base,
+    code,
     columns,
     combine,
     dates,
     groups,
+    missing,
     reshape,
     rows as row_ops,
     sources,
+    stats,
     strings,
     timeseries,
+    values,
 )
 from datacook.engine.ops.base import OpError
 
@@ -837,3 +841,96 @@ def test_split_code_without_strip_stays_custom_code(session: Session) -> None:
         'df = df.assign(**df["s"].str.split(expand=True).add_prefix("s_"))\n'
     )
     assert parser.parse(code, session.registry).records[1].op_id == "custom_code"
+
+
+# --- integers above 2**53 ------------------------------------------------------------------
+
+LONG = pd.DataFrame({
+    "id": pd.array([1, 2**53 + 1, None], dtype="int64[pyarrow]"),
+    "hash": pd.array([1, 2**64 - 1, None], dtype="uint64[pyarrow]"),
+    "f": pd.array([0.5, None, 2.5], dtype="double[pyarrow]"),
+})
+
+
+@pytest.mark.parametrize(
+    ("record", "values_"),
+    [
+        (missing.FillMissing.record(value=0.5), [1, 2**53, 0.5]),
+        (missing.FillMissing.record(value={"id": 0.5}), [1, 2**53, 0.5]),
+        (
+            missing.FillWithStatistic.record(columns=["id", "hash"], statistic="mean"),
+            [1, 2**53, (2**53 + 1) / 2],
+        ),
+        (values.Clip.record(columns=["id"], lower=1.5), [1.5, 2**53, None]),
+        (values.ReplaceValues.record(to_replace=[1], value=1.5), [1.5, 2**53, None]),
+        (timeseries.Shift.record(columns=["id"], fill_value=0.5), [0.5, 1, 2**53]),
+    ],
+)
+def test_long_integers_become_floats(
+    session: Session, tmp_path: pathlib.Path, record: OpRecord, values_: list[float | None]
+) -> None:
+    result = compute(session, record, load(session, tmp_path, LONG))
+    assert str(result["id"].dtype) == "double[pyarrow]"
+    assert [None if pd.isna(v) else v for v in result["id"]] == values_
+
+
+def test_describe_a_table_with_long_integers(session: Session, tmp_path: pathlib.Path) -> None:
+    table = load(session, tmp_path, LONG)
+    result = compute(session, stats.Describe.record(), table).set_index("statistic")
+    assert {str(dtype) for dtype in result.dtypes} == {"double[pyarrow]"}
+    assert result.loc["max"].tolist() == [2.0**53, 2.0**64, 2.5]
+    code = 'df = df.describe().reset_index(names="statistic")'  # without the conversion
+    assert parser.parse(code, session.registry, inputs=["df"]).records == [stats.Describe.record()]
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        reshape.Unpivot.record(value_vars=["id", "f"]),
+        columns.CalculateColumns.record(expr="y = id * 1.5"),
+        code.CustomCode.record(code='df["y"] = df["id"] * 1.5'),
+    ],
+    ids=lambda record: record.op_id,
+)
+def test_other_steps_name_the_column_with_long_integers(
+    session: Session, tmp_path: pathlib.Path, record: OpRecord
+) -> None:
+    table = load(session, tmp_path, LONG[["id", "f"]])
+    with pytest.raises(OpError, match=r"above 2\*\*53 \('id'\) .* Convert the column to Int64"):
+        session.materialize(session.add(record, [table.id]).id)
+    converted = session.add(columns.ChangeDtypes.record(dtype={"id": "Int64"}), [table.id])
+    session.materialize(session.add(record, [converted.id]).id)
+
+
+# --- long ids next to a missing value ------------------------------------------------------
+
+
+@pytest.mark.parametrize("ids", [[SNOWFLAKE, None], [2**64 - 1, None, 3], [-SNOWFLAKE, None]])
+def test_table_data_keeps_the_digits(session: Session, ids: list[int | None]) -> None:
+    data = {"id": ids, "n": [1, None, 2][: len(ids)], "s": ["a", None, "b"][: len(ids)]}
+    result = compute(session, sources.InlineData.record(data=data))
+    assert [None if v is pd.NA else v for v in result["id"]] == ids
+    assert [str(dtype) for dtype in result.dtypes[1:]] == ["int64[pyarrow]", "string[pyarrow]"]
+    code = session.code()
+    assert code.count("pd.NA") == 1  # only where it is needed
+
+
+@pytest.mark.parametrize("backend", ["pyarrow", "numpy_nullable", None])
+def test_infer_types_refuses_to_change_digits(session: Session, backend: str | None) -> None:
+    record = columns.ConvertDtypes.record(dtype_backend=backend)
+
+    def infer(ids: list[Any]) -> list[Any]:
+        op = session.registry[record.op_id]
+        return op.apply(record.params, pd.DataFrame({"id": pd.Series(ids, dtype=object)}))[
+            "id"
+        ].tolist()
+
+    with pytest.raises(OpError, match=f"'id': {SNOWFLAKE} would become 1234567890123456768"):
+        infer([SNOWFLAKE, None])
+    with pytest.raises(OpError, match=r"uint64\[pyarrow\] instead"):
+        infer([2**64 - 1, None])
+    assert infer([2**70 + 1, None]) == [2**70 + 1, None]  # stays an object column
+    assert infer([SNOWFLAKE, pd.NA]) == [SNOWFLAKE, pd.NA]
+    assert infer([SNOWFLAKE, 1]) == [SNOWFLAKE, 1]
+    assert infer([2**60, None, 1]) == [2**60, pd.NA, 1]  # a float holds it
+    assert infer([str(SNOWFLAKE), None]) == [str(SNOWFLAKE), pd.NA]

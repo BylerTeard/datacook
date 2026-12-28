@@ -1,17 +1,22 @@
 """Session: tree edits, events, cache, budget, pinning, threads, previews."""
 
+import itertools
 import threading
 import time
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from datacook.engine import Cancelled, EventKind, OpError, Session
+from datacook.engine import Cancelled, EventKind, OpError, Session, session as session_mod
 from datacook.engine.ops import code, columns, combine, rows, sources
 
 
 if TYPE_CHECKING:
+    import pathlib
+
     import pandas as pd
+
+    from datacook.engine import Event
 
 
 def _source(session: Session, n: int = 5, name: str | None = None):
@@ -535,6 +540,7 @@ def test_evaluate_head_compacts_buffers(session: Session) -> None:
 
 
 def test_is_cached_does_not_touch_lru_and_buffers_count_categoricals() -> None:
+
     import pandas as pd
 
     from datacook.engine import frames
@@ -773,3 +779,73 @@ def test_update_distinguishes_int_and_bool_param_values(session: Session, tmp_pa
         session.materialize(step2.id)
     session.update(step2.id, params=missing.FillMissing.Params(value={"b": True}))
     assert session.materialize(step2.id)["b"].tolist() == [True, True, False]
+
+
+@pytest.mark.parametrize("evicted", [True, False], ids=["memory budget", "free memory"])
+def test_steps_never_mix_two_versions_of_a_file(tmp_path: pathlib.Path, evicted: bool) -> None:
+    path = tmp_path / "data.csv"
+
+    def write(value: int) -> None:
+        path.write_text("a\n" + f"{value}\n" * 20_000 + "0\n" * value, encoding="utf-8")
+
+    write(1)
+    with Session(memory_budget=100_000 if evicted else None) as s:
+        src = s.add(sources.ReadCsv.record(path=str(path)))
+        left = s.add(rows.FilterRows.record(expr="a > 0"), [src.id])
+        right = s.add(rows.Head.record(n=1), [src.id])
+        both = s.add(combine.Concat.record(), [left.id, right.id])
+        other = s.add(rows.Head.record(n=2), [left.id])
+        events: list[Event] = []
+        s.subscribe(events.append)
+        assert s.materialize(left.id)["a"].iloc[0] == 1
+        s.drop(src.id)
+        assert s.materialize(right.id)["a"].tolist() == [1]  # the same file: as before
+        assert EventKind.INVALIDATED not in {e.kind for e in events}
+        s.drop(src.id, right.id)
+        write(2)
+        request = s.request(both.id)
+        assert set(request.result(30)["a"]) == {2}
+        [event] = [e for e in events if e.kind == EventKind.INVALIDATED]
+        assert set(event.node_ids) == {src.id, left.id, right.id, both.id, other.id}
+        assert request.is_stale()  # like after an edit: views ask again
+        assert s.materialize(left.id)["a"].iloc[0] == 2
+        # a preview of two tables
+        s.materialize(left.id)
+        s.drop(src.id, right.id)
+        write(3)
+        assert set(s.evaluate(combine.Concat.record(), [left.id, right.id])["a"]) == {3}
+
+
+def test_two_files_that_changed_are_both_read_again(tmp_path: pathlib.Path) -> None:
+    """The second change hid the first one from the steps below."""
+    paths = [tmp_path / "one.csv", tmp_path / "two.csv"]
+
+    def write(*values: int) -> None:
+        for path, value in zip(paths, values, strict=True):
+            path.write_text(f"a\n{value}\n", encoding="utf-8")
+
+    write(1, 10)
+    with Session() as s:
+        one, two = (s.add(sources.ReadCsv.record(path=str(path))).id for path in paths)
+        left = s.add(rows.FilterRows.record(expr="a > 0"), [one])
+        middle = s.add(combine.Concat.record(), [one, two])
+        both = s.add(combine.Concat.record(), [left.id, middle.id])
+        s.materialize(left.id)
+        s.materialize(two)
+        s.drop(one, two)
+        write(200, 3000)
+        assert s.materialize(both.id)["a"].tolist() == [200, 200, 3000]
+
+
+def test_a_file_that_keeps_changing_is_read_all_the_same(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "log.csv"
+    path.write_text("a\n1\n", encoding="utf-8")
+    count = itertools.count()
+    monkeypatch.setattr(session_mod, "_file_state", lambda _record: (next(count), 0))
+    with Session(memory_budget=1) as s:
+        src = s.add(sources.ReadCsv.record(path=str(path)))
+        steps = [s.add(rows.Head.record(n=1), [src.id]).id for _ in range(2)]
+        both = s.add(combine.Concat.record(), steps)
+        assert s.materialize(both.id)["a"].tolist() == [1, 1]

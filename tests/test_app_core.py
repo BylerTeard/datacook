@@ -15,7 +15,7 @@ import pytest
 from datacook.app.eventqueue import RESET_THRESHOLD, Batch, EventQueue, Posted, coalesce
 from datacook.app.jobs import JobRunner
 from datacook.app.pins import PinBook
-from datacook.app.settings import AppSettings
+from datacook.app.settings import MAX_RECENT, MAX_RECENT_OPS, AppSettings
 from datacook.app.testing import FakeSession
 from datacook.engine import Event, EventKind
 from datacook.engine.ops import rows, sources
@@ -439,3 +439,71 @@ def test_deeply_nested_settings_are_ignored(tmp_path: pathlib.Path) -> None:
     path = tmp_path / "settings.json"
     path.write_text("[" * 100_000 + "]" * 100_000, encoding="utf-8")
     assert AppSettings.load(path) == AppSettings()
+
+
+def test_two_windows_keep_each_others_settings(tmp_path: pathlib.Path) -> None:
+    """Each wrote all of its own settings, so the last one removed what the other changed."""
+    path = tmp_path / "settings.json"
+    start = AppSettings(
+        recent_files=("old", "older"),
+        trusted_code=("t",),
+        custom_agents={
+            "a": {"name": "A", "command": ("a",)},
+            "b": {"name": "B", "command": ("b",)},
+        },  # ty: ignore[invalid-argument-type]
+    )
+    start.save(path, base=start)  # no file yet: all of them
+    assert AppSettings.load(path) == start
+
+    def change(base: AppSettings, **changes: object) -> AppSettings:
+        new = AppSettings.model_validate({**base.model_dump(), **changes})
+        new.save(path, base=base)
+        return new
+
+    agents = start.model_dump()["custom_agents"]
+    one = change(start, preview_rows=500, recent_files=("one", "old", "older"))
+    two = change(start, language="de", recent_files=("older", "old"), trusted_code=("u", "t"))
+    one = change(one, trusted_code=("v", "t"), custom_agents={"b": agents["b"]})
+    c = {"name": "C", "command": ("c",)}
+    change(two, custom_agents={**agents, "c": c})
+    saved = AppSettings.load(path)
+    assert (saved.preview_rows, saved.language) == (500, "de")
+    assert saved.recent_files == ("older", "one", "old")
+    assert saved.trusted_code == ("v", "u", "t")
+    assert list(saved.custom_agents) == ["b", "c"]
+    change(one, recent_files=tuple(map(str, range(MAX_RECENT))))
+    assert AppSettings.load(path).recent_files == tuple(map(str, range(MAX_RECENT)))
+
+
+def test_a_full_list_keeps_what_another_window_used_last(tmp_path: pathlib.Path) -> None:
+    """An entry pushed off the end counted as removed, wherever it was in the file."""
+    path = tmp_path / "settings.json"
+    start = AppSettings(recent_ops=tuple(f"op{i}" for i in range(MAX_RECENT_OPS)))
+    start.save(path)
+    *others, last = start.recent_ops
+    start.model_copy(update={"recent_ops": (last, *others)}).save(path, base=start)
+    start.model_copy(update={"recent_ops": ("new", *others)}).save(path, base=start)
+    assert AppSettings.load(path).recent_ops == ("new", last, *others[:-1])
+
+
+def test_settings_replace_a_damaged_file(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "settings.json"
+    path.write_text("{")
+    settings = AppSettings(preview_rows=7, language="de")
+    settings.save(path, base=settings.model_copy(update={"language": None}))
+    assert AppSettings.load(path) == settings
+
+
+def test_settings_are_saved_by_one_process_at_a_time(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "settings.json"
+    AppSettings().save(path)
+    code = (
+        "import pathlib, sys\nfrom datacook.app.settings import AppSettings\n"
+        "path, name = pathlib.Path(sys.argv[1]), sys.argv[2]\nold = AppSettings()\n"
+        "for i in range(20):\n"
+        "    new = old.model_copy(update={'trusted_code': (f'{name}{i}', *old.trusted_code)})\n"
+        "    new.save(path, base=old)\n    old = new\n"
+    )
+    jobs = [subprocess.Popen([sys.executable, "-c", code, str(path), n]) for n in "ab"]
+    assert [job.wait(60) for job in jobs] == [0, 0]
+    assert set(AppSettings.load(path).trusted_code) == {f"{n}{i}" for n in "ab" for i in range(20)}

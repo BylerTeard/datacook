@@ -1,6 +1,7 @@
 """Whole-tree / path scripts and parsing them back."""
 
 import ast
+from typing import TYPE_CHECKING
 lazy import pathlib
 
 import pandas as pd
@@ -10,6 +11,10 @@ from datacook.engine import Session, codegen, parser
 from datacook.engine.node import Node
 from datacook.engine.ops import base, code, columns, combine, missing, rows, sources
 from datacook.i18n import _
+
+
+if TYPE_CHECKING:
+    from datacook.engine.ops import OpRecord
 
 
 @pytest.mark.parametrize(
@@ -243,6 +248,15 @@ CUSTOM_CASES = {
     "comments": '# leading comment\ndf["b"] = 1\n# trailing comment',
     "comment_only": "# only a comment",
     # indenting a triple-quoted string for the function form would change its value (#55)
+    # code for a module, not for a function (#131)
+    "star_import": 'from math import *\ndf["c"] = floor(2.5)',
+    "future": 'from __future__ import annotations\ndf["c"] = """\\n"""',
+    "global": (
+        "total = 0\ndef add(v):\n    global total\n    total += v\n"
+        "    return total\ndf['c'] = df['a'].map(add)"
+    ),
+    "star_return": 'from math import *\ndf["c"] = """a\nreturn b"""',
+    "star_quotes": "from math import *\ndf['c'] = '''a\n b''' + \"\"\"\\t\"\"\"",
     "triple_quoted": 'df["s"] = """x\ny\n  z"""\ndf["t"] = f"""{len(df)}\n{df["a"].sum()}\n"""',
 }
 
@@ -526,3 +540,297 @@ def test_custom_code_with_the_imports_of_the_script_stays_as_it_is(session: Sess
     text = "import numpy as np\ndf['b'] = np.sqrt(df['a'])"
     session.add(code.CustomCode.record(code=text), [a.id])
     assert session.code().endswith(f"# Custom code\n{text}\n")
+
+
+def _import_like_python(text: str) -> list[OpRecord]:
+    """The records of an imported script, after checking that its steps give `df` as Python."""
+    ns: dict = {}
+    exec(text, ns)
+    with Session() as s:
+        nodes = s.import_script(text)
+        pd.testing.assert_frame_equal(s.materialize(nodes[-1].id), ns["df"])
+        exported: dict = {}
+        exec(s.code(), exported)
+        pd.testing.assert_frame_equal(exported["df"], ns["df"])
+        with Session() as other:
+            again = other.import_script(s.code())
+            assert [n.record for n in again] == [n.record for n in nodes]
+        return [n.record for n in nodes]
+
+
+@pytest.mark.parametrize(
+    ("definitions", "text", "code_"),
+    [
+        (
+            "import re",
+            'df["b"] = df["a"].map(lambda v: re.sub("1", "x", str(v)))',
+            'import re\ndf["b"] = df["a"].map(lambda v: re.sub("1", "x", str(v)))',
+        ),
+        (
+            "import xml.dom\nimport re\n\nimport re\nimport xml.sax\nimport xml.dom",
+            'df["b"] = [len(m.__name__) for m in (re, xml.dom, re)]',
+            (
+                "import xml.dom\nimport re\nimport xml.sax\n"
+                'df["b"] = [len(m.__name__) for m in (re, xml.dom, re)]'
+            ),
+        ),
+        ("rate = 1.19", 'df["b"] = df["a"] * rate', 'rate = 1.19\ndf["b"] = df["a"] * rate'),
+        (
+            "import os, math\nfrom datetime import date, timedelta, datetime",
+            'df["b"] = math.pi\ndf["c"] = date(2026, 1, 1) + timedelta(1)',
+            (
+                "import math\nfrom datetime import date, timedelta\n"
+                'df["b"] = math.pi\ndf["c"] = date(2026, 1, 1) + timedelta(1)'
+            ),
+        ),
+        # what the definitions need in turn, in the script's order, with their comments
+        (
+            (
+                "FACTOR = 3\nUNUSED = 1\n\n"
+                "# doubles\ndef double(v):\n    return v * FACTOR * two()\n\n\n"
+                "def two():\n    return 2"
+            ),
+            'df["b"] = double(df["a"])',
+            (
+                "FACTOR = 3\n# doubles\ndef double(v):\n    return v * FACTOR * two()\n"
+                'def two():\n    return 2\ndf["b"] = double(df["a"])'
+            ),
+        ),
+        # changed in place, and replaced before the step
+        (
+            'names = ["b"]\n\nnames.append("c")\n\nn = 1\n\nn = 2',
+            "for name in names:\n    df[name] = n",
+            'names = ["b"]\nnames.append("c")\nn = 2\nfor name in names:\n    df[name] = n',
+        ),
+        # the value of the moment
+        (
+            "x = 1\n\ny = x + 1\n\nx = 5",
+            'df["b"] = x * y',
+            'x = 1\ny = x + 1\nx = 5\ndf["b"] = x * y',
+        ),
+        ("from math import *", 'df["b"] = floor(2.5)', 'from math import *\ndf["b"] = floor(2.5)'),
+        (
+            "import numpy as numpy_",
+            'df["b"] = numpy_.pi',
+            'import numpy as numpy_\ndf["b"] = numpy_.pi',
+        ),
+        ("n = 0\nif True:\n    n = 1", 'df["b"] = n', 'n = 0\nif True:\n    n = 1\ndf["b"] = n'),
+        # perhaps the loop does not run
+        (
+            "n = 10\nfor i in []:\n    n = i",
+            'df["b"] = n',
+            'n = 10\nfor i in []:\n    n = i\ndf["b"] = n',
+        ),
+        # bound by the step itself, but only after a function has read it
+        (
+            "k = 3",
+            "def f(v):\n    return v * k\ndf['b'] = f(df['a'])\nk = 5",
+            "k = 3\ndef f(v):\n    return v * k\ndf['b'] = f(df['a'])\nk = 5",
+        ),
+        # changed by calls
+        (
+            "xs = [1, 2, 3]\nlast = xs.pop()",
+            'df["b"] = len(xs)',
+            'xs = [1, 2, 3]\nlast = xs.pop()\ndf["b"] = len(xs)',
+        ),
+        (
+            "def more(v):\n    v.append(1)\n\nxs = []\n\nmore(xs)",
+            'df["b"] = len(xs)',
+            'def more(v):\n    v.append(1)\nxs = []\nmore(xs)\ndf["b"] = len(xs)',
+        ),
+        # nothing the step uses
+        (
+            "import re\nrate = 2",
+            'df["b"] = [len(rate) for rate in "abc"]',
+            'df["b"] = [len(rate) for rate in "abc"]',
+        ),
+        # functions that work on the table by its name
+        (
+            "def add():\n    df['b'] = 1",
+            "add()",
+            "def add():\n    df['b'] = 1\nadd()",
+        ),
+    ],
+)
+def test_import_keeps_definitions_for_the_steps_using_them(
+    definitions: str, text: str, code_: str
+) -> None:
+    """Custom steps failed: imports were dropped, constants and functions steps of their own."""
+    script = f"{READ}{definitions}\n\n{text}\n"
+    records = _import_like_python(script)
+    assert len(records) == 2
+    assert records[1] == code.CustomCode.record(code=code_)
+
+
+def test_import_keeps_definitions_before_the_first_table_and_of_other_steps() -> None:
+    script = (
+        "import re\nimport pandas as pd\n\ndef double(v):\n    return v * 2\n\n"
+        + READ
+        + "k = 3\ndf['c'] = double(df['a']) * k\n\n"
+        + "df['d'] = df['a'].map(lambda v: re.escape(str(v))) + str(k)\n"
+    )
+    records = _import_like_python(script)
+    assert [r.op_id for r in records] == ["inline_data", "custom_code", "custom_code"]
+    assert records[2].params.model_dump()["code"].startswith("import re\nk = 3\ndf['d']")
+
+
+def test_import_follows_a_changed_list_with_two_names() -> None:
+    text = "xs = [1]\nys = xs\n\nxs.append(2)\nxs = [10]\ndf['b'] = len(xs)\n\ndf['c'] = len(ys)\n"
+    *_, last = _import_like_python(READ + text)
+    text = "xs = [1]\nys = xs\nxs.append(2)\ndf['c'] = len(ys)"
+    assert last == code.CustomCode.record(code=text)
+    # a call that may change its argument, but has the table: the list can still be used
+    _import_like_python(f"{READ}xs = [1, 2, 3]\n\ndf.insert(0, 'z', xs)\n\ndf['c'] = xs\n")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"df = 10\nk = df + 1\n\n{READ}df['b'] = k",  # was a number before it was the table
+        f"{READ}k = [1, 2]\n\ndf['b'] = k.pop()\n\ndf['c'] = len(k)",
+    ],
+)
+def test_import_refuses_values_that_later_steps_cannot_have(session: Session, text: str) -> None:
+    with pytest.raises(parser.ParseError, match="custom code needs a value of"):
+        parser.parse(f"import pandas as pd\n\n{text}\n", session.registry)
+
+
+def test_values_of_a_table_are_not_repeated_in_later_steps(session: Session) -> None:
+    """Computed again in the later step they could be other values."""
+    text = "total = 0\n\ntotal = df['a'].sum()\n\ndf['c'] = total"
+    with pytest.raises(parser.ParseError, match=r"line 9: .*multiple tables or values"):
+        parser.parse(READ + text, session.registry)
+    text = "k = total = 0\n\nk, total = 1, df['a'].sum()\n\ndf['c'] = total + k"
+    *_, last = parser.parse(READ + text, session.registry).records
+    assert last == code.CustomCode.record(code="df['c'] = total + k")
+
+
+def test_calls_that_no_step_uses_stay_steps(session: Session) -> None:
+    text = "import os\n\nn = 1\n\nhere = os.getcwd()\n\ndf = df.head(n)"
+    records = parser.parse(READ + text, session.registry).records
+    assert records[1] == code.CustomCode.record(code="import os\nhere = os.getcwd()")
+    assert len(records) == 3
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["k = 1", "import re", "def f():\n    return 1", "print(1)", "d = df\nk = 1\ndf = d"],
+)
+def test_custom_code_without_a_table_comes_back(session: Session, text: str) -> None:
+    source = session.add(sources.InlineData.record(data={"a": [1, 2]}))
+    session.add(code.CustomCode.record(code=text), [source.id])
+    with Session() as other:
+        nodes = other.import_script(session.code())
+        assert [n.record for n in nodes] == [n.record for n in session.nodes()]
+
+
+READ_FILE = 'df = pd.read_csv("a.csv")\n'
+
+
+@pytest.mark.parametrize(
+    ("text", "ops"),
+    [
+        (f'{READ_FILE}df["y"] = df["x"] * 2', ["read_csv", "custom_code"]),
+        (f'{READ_FILE}df = df.head(5)\ndf["y"] = df["x"]', ["read_csv", "head", "custom_code"]),
+        ('PATH = "a.csv"\ndf = pd.read_csv(PATH)', ["read_csv"]),
+        ('D = "."\nN = "a"\ndf = pd.read_csv(f"{D}/{N}" + ".csv")', ["read_csv"]),
+        (f'n = 1\ncols = ["x"]\n\n{READ_FILE}\ndf = df[cols].head(n)', ["read_csv", "custom_code"]),
+        (f'n = 1\ncols = ["x"]\n\n{READ_FILE}\ndf = df[cols]', ["read_csv", "select_columns"]),
+        (f'pd.set_option("display.max_rows", 60)\n\n{READ_FILE}', ["read_csv", "custom_code"]),
+        (f"def double(v):\n    return v * 2\n\n{READ_FILE}", ["read_csv"]),
+        ('df = pd.read_csv("a.csv").query("x > 1")', ["read_csv", "filter_rows"]),
+        (
+            'df = (\n    pd.read_csv("a.csv")  # é\n    .assign(ä=lambda d: d.x)\n)\ndf["b"] = 1',
+            ["read_csv", "custom_code", "custom_code"],
+        ),
+        ('df = pd.read_csv("a.csv")[["x"]].groupby("x").size().reset_index()', None),
+        (f'{READ_FILE}df = df.head(2).loc[:, ["x"]]', ["read_csv", "custom_code"]),
+        (f'{READ_FILE}b = df.head(2).loc[:, ["x"]]\ndf = b.head(1)', None),
+        # a second table
+        (
+            f'{READ_FILE}\nb = pd.read_csv("a.csv")\nb["q"] = 5\n\ndf = df.merge(b, on=["x"])',
+            ["read_csv", "read_csv", "custom_code", "merge"],
+        ),
+        (
+            f'{READ_FILE}\nb = pd.read_csv("a.csv").assign(q=5)\n\ndf = df.merge(b, on=["x"])',
+            ["read_csv", "read_csv", "custom_code", "merge"],
+        ),
+        (
+            (
+                f'{READ_FILE}\nb = pd.read_csv("a.csv").groupby("x", as_index=False).size()\n\n'
+                'df = df.merge(b, on=["x"])'
+            ),
+            ["read_csv", "custom_code"],
+        ),
+    ],
+)
+def test_import_of_code_around_the_first_read(
+    text: str, ops: list[str] | None, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refused: something before the first read, right below it or chained to it."""
+    monkeypatch.chdir(tmp_path)
+    pd.DataFrame({"x": [1, 2, 3]}).to_csv("a.csv", index=False)
+    records = _import_like_python(f'"""My analysis."""\nimport pandas as pd\n\n{text}\n')
+    assert ops is None or [r.op_id for r in records] == ops
+
+
+@pytest.mark.parametrize(
+    ("text", "line"),
+    [
+        ('df["y"] = 1\n\ndf = pd.read_csv("a.csv")', 3),
+        ("k = 1\ndf = load()\n\ndf['y'] = 1", 4),
+        ('PATH = "a.csv"\ndf = pd.DataFrame({"x": range(3)})\ndf["y"] = 1', 4),
+        ("def load():\n    return 1", 3),
+        ('df = print("start")\n\ndf = pd.read_csv("a.csv")', 3),  # not a step on the table
+        ('df = 5\nprint(df)\n\ndf = pd.read_csv("a.csv")', 4),
+    ],
+)
+def test_import_names_the_line_it_does_not_understand(
+    session: Session, text: str, line: int
+) -> None:
+    with pytest.raises(parser.ParseError, match="no 'df'") as info:
+        parser.parse(f"import pandas as pd\n\n{text}\n", session.registry)
+    assert info.value.lineno == line
+
+
+def test_changed_constants_are_not_written_out(session: Session) -> None:
+    text = "cols = []\n\nother = cols\nother.append('b')\n\ncols.append('a')\n\ndf = df[other]"
+    nodes = session.import_script(READ + text)
+    assert list(session.materialize(nodes[-1].id).columns) == ["b", "a"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "raw = df\n\ndf['a'] = df['a'] * 2\n\nresult = pd.concat([df, raw], ignore_index=True)",
+        "raw = df\ndf['a'] = df['a'] * 2\n\nresult = raw.head(2)",
+        "raw = df\n\ndf.drop(columns=['a'], inplace=True)\n\nresult = raw.head(2)",
+        "raw = df\n\nraw['a'] = 5\n\nresult = df.head(2)",
+        # changed, then replaced
+        "raw = df\n\ndf['a'] = 5\ndf = df[df['b'] * 2 > 8]\n\nresult = raw.head(3)",
+        "raw = df\ndf['a'] = 5\ndf = df.head(1)\ndf['a'] = 6\n\nresult = raw.head(3)",
+        # next to definitions
+        "import math\nraw = df\nk = 2\n\ndf['a'] = df['a'] * k\n\nresult = raw.head(2)",
+        # a block with two tables
+        "import math\nraw = df.copy()\ndf['a'] = math.pi\n\nresult = raw.head(2)",
+        "raw = df\nraw['a'] = 7\nother = df.copy()\n\nresult = df.head(2)",
+        # another table
+        "raw = df.copy()\n\ndf['a'] = 5\n\nresult = raw.head(2)",
+        "raw = df\n\ndf = df.head(1)\n\ndf['a'] = 5\n\nresult = raw.head(3)",
+        "raw = df\n\ndf = df.assign(a=5)\ndf['b'] = 6\n\nresult = raw.head(3)",
+        "raw = df\n\nraw = df.head(1)\n\ndf['a'] = 5\n\nresult = raw.head(3)",
+    ],
+)
+def test_import_knows_two_names_of_one_table(session: Session, text: str) -> None:
+    """A change in place did not reach the other name."""
+    ns: dict = {}
+    exec(READ + text, ns)
+    nodes = session.import_script(READ + text)
+    assert session.materialize(nodes[-1].id).to_dict("list") == ns["result"].to_dict("list")
+
+
+def test_import_refuses_what_it_cannot_follow_for_two_names(session: Session) -> None:
+    text = "raw = df\n\nfor i in [1]:\n    df['a'] = i\n    df = df.head(2)\n\nresult = raw.head(1)"
+    with pytest.raises(parser.ParseError, match="line 7: 'raw' is the same table as 'df'"):
+        parser.parse(READ + text, session.registry)
+    parser.parse(READ + text.removesuffix("raw.head(1)") + "df.head(1)", session.registry)

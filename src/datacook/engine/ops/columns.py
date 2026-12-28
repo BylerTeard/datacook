@@ -372,8 +372,35 @@ class ConvertDtypes(base.DtypeBackendCall):
             json_schema_extra={"choices": base.PANDAS_BACKEND_CHOICES},
         )
 
+    @staticmethod
+    def _check_digits(column: pd.Series) -> None:
+        """Refuse a column of Python integers that pandas would round.
+
+        It turns one with missing values into floats first, exact up to 2**53.
+        """
+        present = column.dropna()
+        if all(value is pd.NA for value in column[column.isna()]) or (
+            pd.api.types.infer_dtype(present) != "integer"
+        ):
+            return
+        low, high = min(present), max(present)
+        kind = "int64" if low >= -(2**63) and high < 2**63 else "uint64"
+        if kind == "uint64" and not (low >= 0 and high < 2**64):
+            return  # no type for them: pandas leaves the column as it is
+        rounded = next((v for v in present if abs(v) > 2**53 and int(float(v)) != v), None)
+        if rounded is not None:
+            msg = (
+                f"{str(column.name)!r}: {rounded} would become {int(float(rounded))} (whole"
+                " numbers above 2**53 in a column with missing values are rounded): convert the"
+                f" column to {kind}[pyarrow] instead (Change data type)"
+            )
+            raise base.OpError(msg)
+
     @classmethod
     def apply(cls, params: Params, *inputs: Frame) -> Frame:
+        for i, column in enumerate(inputs[0].dtypes):
+            if pd.api.types.is_object_dtype(column):
+                cls._check_digits(inputs[0].iloc[:, i])
         if params.dtype_backend != "numpy_nullable":
             return super().apply(params, *inputs)
         frame = inputs[0]

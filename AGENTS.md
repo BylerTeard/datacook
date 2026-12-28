@@ -102,7 +102,8 @@ feature without a row saying where it went or which owner decision dropped it. O
     pixel, density grid, histogram) and `to_code` (pandas / matplotlib), entry point group
     `datacook.plots` (`default_plots()`). Design + backend measurements:
     `docs/design/visualization.md`.
-  - `codegen.py` / `parser.py`: script for a node path or the whole tree / back to steps;
+  - `codegen.py` / `parser.py`: script for a node path or the whole tree / back to steps
+    (`definitions.py`: imports, constants, functions that custom steps take along);
     `codegen.render()` / `Session.render_code()` also return each node's line span;
     `codegen.blocks(..., unique=True)`: one variable per step (notebooks).
   - `notebooks.py`: the tree as notebook cells (`cells()`: imports cell + one cell per step,

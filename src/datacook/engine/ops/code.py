@@ -87,6 +87,57 @@ def needs_function(code: str) -> bool:
     )
 
 
+def needs_module(code: str, *, function: bool) -> bool:
+    """Whether `code` has statements that only work in a module of its own.
+
+    Star imports are not allowed in a function, `__future__` imports only at the start of a
+    file, and in a function `global` means the names of the script.
+    """
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and (
+            node.module == "__future__" or any(alias.name == "*" for alias in node.names)
+        ):
+            return True
+        if function and isinstance(node, ast.Global):
+            return True
+    return False
+
+
+def _module_body(code: str) -> str:
+    """The body of a function (on `df`) that runs `code` like `CustomCode.apply` does."""
+    if "\r" in code or ('"""' in code and "'''" in code):
+        text = repr(code)
+    else:
+        quotes = "'''" if '"""' in code else '"""'
+        text = f"{'r' if '\\' in code else ''}{quotes}\n{code}\n{quotes}"
+    return (
+        f'namespace = {{"pd": pd, "np": np, "{VAR}": {VAR}}}\n'
+        f"exec({text}, namespace)\n"
+        f'return namespace["{VAR}"]'
+    )
+
+
+def module_code(function: ast.FunctionDef) -> str | None:
+    """The custom code in a function with a `_module_body`; None for any other function."""
+    match function.body:
+        case [
+            first,
+            ast.Expr(ast.Call(args=[ast.Constant(value=str() as text), _])) as second,
+            ast.Return(value=ast.expr() as result),
+        ]:
+            code = text.removeprefix("\n").removesuffix("\n")
+        case _:
+            return None
+    start, _return, end = _module_body(code).rpartition("\nreturn ")
+    body = ast.parse(f"{start}\n{end}").body
+    found = [first, second, ast.Expr(result)]
+    return code if [ast.dump(s) for s in body] == [ast.dump(s) for s in found] else None
+
+
 def _bound_names(code: str) -> set[str]:
     """Module-level names bound by `code` (including `global` declarations inside functions)."""
     try:
@@ -182,9 +233,11 @@ class CustomCode(base.Op):
         # other variables (branches), helper names colliding with script variables, or code
         # the parser would not read back as one step: a function on a shallow copy (as in
         # `apply`), so local helpers and in-place edits cannot leak to other script variables
-        body = indent_body(code)
+        body = f"{code}\nreturn {VAR}"
+        if needs_module(code, function=True):
+            body = _module_body(code)
         call = f"{FUNCTION}({input_var}.copy(deep=False))"
-        return f"def {FUNCTION}({VAR}):\n{body}\n{INDENT}return {VAR}\n{output} = {call}"
+        return f"def {FUNCTION}({VAR}):\n{indent_body(body)}\n{output} = {call}"
 
     @classmethod
     def to_code(cls, params: Params, inputs: Sequence[str], output: str) -> str:
@@ -198,6 +251,7 @@ class CustomCode(base.Op):
         if (
             inputs[0] == VAR == output
             and not needs_function(code)
+            and not needs_module(code, function=False)
             and not ((_bound_names(code) - {VAR}) & used)
         ):
             return code

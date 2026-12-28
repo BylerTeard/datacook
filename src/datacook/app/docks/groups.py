@@ -45,6 +45,7 @@ from datacook.app import groupsteps
 from datacook.app.docks.nodetree import node_label
 from datacook.app.slots import SlotState
 from datacook.app.uimodules import DockSpec
+from datacook.app.widgets.floatdigits import show_all_digits
 from datacook.engine import recipes, timecol
 from datacook.engine.frames import kind_of_dtype
 from datacook.engine.ops import groups
@@ -186,6 +187,7 @@ class GroupsDock(QtWidgets.QWidget):
         self.model = DataFrameModel(
             self.holder, sort_mode="permutation", read_only=True, parent=self
         )
+        show_all_digits(self.model)
         self.view = QtWidgets.QTableView()
         self.view.setObjectName("groups-table")
         self.view.setModel(self.model)

@@ -19,6 +19,7 @@ from datacook.app.controllers.preview import PreviewController
 from datacook.app.jobs import JobRunner
 from datacook.app.pins import PinBook
 from datacook.app.state import AppState
+from datacook.i18n import _
 lazy from datacook.engine import Session, frames as frames_mod
 
 
@@ -97,6 +98,9 @@ class AppController(QtCore.QObject):
         self.nodes.slot.release = self.release_frames
         self.preview.slot.release = self.release_frames
         self.state.settings_changed.connect(self._on_settings_changed)
+        self._saved_settings = settings
+        """The settings when the file was last read or written by this window."""
+        self._settings_unsaved = False
         self._closed = False
 
     # --- memory ------------------------------------------------------------------------
@@ -155,6 +159,24 @@ class AppController(QtCore.QObject):
         node_id: str | None = None,
     ) -> None:
         self.message_posted.emit(Message(str(text), level, node_id))
+
+    def save_settings(self) -> bool:
+        """Write what changed to the settings file (other windows write to it, too).
+
+        If that fails, say so once and keep the settings for this session.
+        """
+        settings = self.state.settings
+        try:
+            settings.save(base=self._saved_settings)
+        except OSError as e:
+            if not self._settings_unsaved:
+                self._settings_unsaved = True
+                msg = _("The settings cannot be saved and are lost at the next start: {error}")
+                self.notify(str(msg).format(error=e), "error")
+            return False
+        self._saved_settings = settings
+        self._settings_unsaved = False
+        return True
 
     # --- project -----------------------------------------------------------------------
     def new_project(self) -> None:

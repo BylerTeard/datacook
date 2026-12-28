@@ -1,10 +1,11 @@
 """ProjectController on the real engine: project round trip, reader dialog, exports."""
 
 import pathlib
+import threading
 from typing import TYPE_CHECKING
 
 import pandas as pd
-from prettyqt.qt import QtGui, QtWidgets
+from prettyqt.qt import QtCore, QtGui, QtWidgets
 import pytest
 
 from datacook.app.controllers import AppController
@@ -417,3 +418,99 @@ def test_command_line_paths(real_app: AppController, tmp_path, csv_file, qtbot) 
     assert [n.id for n in real_app.session.nodes()] == [root]
     assert window.windowTitle() == "cli.datacook - DataCook"
     assert opened == [str(csv_file)]
+
+
+class _SlowWriter:
+    """Writes when it is told to (`go`), or fails."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.go = threading.Event()
+        self.error: Exception | None = None
+        monkeypatch.setattr(WriteCsv, "write", self.write)
+
+    def write(self, _session: object, _node: str, path: pathlib.Path, _params: object) -> None:
+        assert self.go.wait(20)
+        if self.error is not None:
+            raise self.error
+        path.write_text("written")
+
+
+@pytest.fixture
+def exporting(
+    real_app: AppController, ctl: ProjectController, tmp_path: pathlib.Path, monkeypatch
+) -> Iterator[tuple[_SlowWriter, list[pathlib.Path], list[str]]]:
+    """Three exports, two at a time: the last one waits."""
+    writer = _SlowWriter(monkeypatch)
+    messages: list[str] = []
+    real_app.message_posted.connect(lambda m: messages.append(m.text))
+    real_app.state.current = real_app.commands.add_node(sources.InlineData.record(data={"a": [1]}))
+    real_app.commands.set_clean()
+    paths = [tmp_path / f"out{i}.csv" for i in range(3)]
+    for path in paths:
+        assert ctl.export_data("csv", path, WriteCsv.Params())
+    yield writer, paths, messages
+    writer.go.set()
+
+
+def _exports_dialog() -> QtWidgets.QProgressDialog:
+    found = [w for w in QtWidgets.QApplication.topLevelWidgets() if w.isVisible()]
+    [dialog] = [w for w in found if isinstance(w, QtWidgets.QProgressDialog)]
+    return dialog
+
+
+@pytest.mark.parametrize("leave", ["close", "new", "open"])
+def test_exports_are_finished_before_the_project_goes(
+    ctl: ProjectController, exporting, leave: str, tmp_path: pathlib.Path
+) -> None:
+    """The third one was never written, and the others were not reported."""
+    writer, paths, messages = exporting
+    project = tmp_path / "p.datacook"
+    assert ctl.save_as(project)
+    seen: list[str] = []
+
+    def release() -> None:
+        seen.append(_exports_dialog().labelText())
+        writer.go.set()
+
+    QtCore.QTimer.singleShot(100, release)
+    assert {"close": ctl.close_requested, "new": ctl.new, "open": lambda: ctl.open(project)}[
+        leave
+    ]()
+    assert seen == ["Still exporting: out0.csv, out1.csv, out2.csv"]
+    assert [path.read_text() for path in paths] == ["written"] * 3
+    assert {f"Exported {path.name}" for path in paths} <= set(messages)
+    assert not ctl.running_exports()
+
+
+def test_a_failed_export_keeps_the_project_open(ctl: ProjectController, exporting) -> None:
+    writer, _paths, messages = exporting
+    writer.error = OSError("disk full")
+    writer.go.set()
+    assert not ctl.close_requested()
+    assert any("disk full" in text for text in messages)
+    assert ctl.close_requested()  # nothing is left to wait for
+
+
+def test_stopped_exports_can_be_started_again(
+    real_app: AppController, ctl: ProjectController, exporting, qtbot
+) -> None:
+    writer, paths, messages = exporting
+
+    def stop() -> None:
+        button = _exports_dialog().findChild(QtWidgets.QPushButton)
+        assert button is not None
+        button.click()
+
+    QtCore.QTimer.singleShot(100, stop)
+    assert ctl.new()
+    assert messages[-1] == "Stopped exporting out0.csv, out1.csv, out2.csv"
+    real_app.state.current = real_app.commands.add_node(sources.InlineData.record(data={"a": [1]}))
+    writer.go.set()
+    qtbot.waitUntil(lambda: paths[0].exists() and paths[1].exists())
+    assert not paths[2].exists()
+
+    def again() -> bool:
+        return ctl.export_data("csv", paths[0], WriteCsv.Params())
+
+    qtbot.waitUntil(again)  # it was "already running" until the app was restarted
+    qtbot.waitUntil(lambda: messages[-1] == "Exported out0.csv")

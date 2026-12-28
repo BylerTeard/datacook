@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import functools
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 lazy import ast
+lazy import copy
 lazy import io
 lazy import itertools
 lazy import json
@@ -645,9 +646,12 @@ class ReadCsv(ReadOp):
             json_schema_extra={"choices": _CSV_ENGINES, "section": base.MORE_OPTIONS},
         )
         low_memory: bool = Field(
-            True,
+            False,
             title=N_("Low-memory chunks"),
-            description=N_("Disable to inspect full columns before inferring types (C parser)."),
+            description=N_(
+                "Read large files faster, in parts: a column with text in only some of them"
+                " then holds both numbers and text (C parser)."
+            ),
             json_schema_extra={"section": base.MORE_OPTIONS},
         )
         float_precision: FloatPrecision | None = Field(
@@ -718,6 +722,38 @@ class ReadCsv(ReadOp):
                 msg = "nrows is not supported with the PyArrow engine"
                 raise ValueError(msg)
             return self
+
+    @classmethod
+    def _c_parser(cls, params: Params) -> bool:
+        """Whether pandas reads the file with its C parser (it alone knows `low_memory`)."""
+        sep = params.sep
+        return (
+            params.engine in (None, "c")
+            and sep is not None
+            and (sep == r"\s+" or len(sep.encode("utf-8", "surrogatepass")) == 1)
+            and params.quotechar.isascii()
+            and not params.skipfooter
+        )
+
+    @classmethod
+    def call_args(cls, params: Any) -> tuple[list[Any], dict[str, Any]]:
+        """`low_memory=False`, unlike pandas, whose own default is left out of the code.
+
+        In parts, a column gets the type of each part: numbers here, text there. The other
+        parsers do not take the argument.
+        """
+        args, kwargs = super().call_args(params)
+        kwargs.pop("low_memory", None)
+        if params.low_memory != cls._c_parser(params):
+            kwargs["low_memory"] = params.low_memory
+        return args, kwargs
+
+    @classmethod
+    def params_from_call(cls, args: list[Any], kwargs: dict[str, Any]) -> Any:
+        params: Any = super().params_from_call(args, kwargs)
+        if params is None or "low_memory" in kwargs:
+            return params
+        return params.model_copy(update={"low_memory": cls._c_parser(params)})
 
     @classmethod
     def _needs_str_columns(cls, params: Params) -> bool:
@@ -1403,6 +1439,14 @@ class ReadJson(ReadOp):
         return cls._nrows_head(params, n)
 
 
+_TEXT_TYPES = frozenset({"string", "str", "string[pyarrow]"})
+
+
+def _header_label(name: str, *, numbered: bool) -> str | int:
+    """What pandas calls a column while it reads: a number if the sheet has no header."""
+    return int(name) if numbered and name.isdecimal() else name
+
+
 class ReadExcel(ReadOp):
     id = "read_excel"
     format_id = "excel"
@@ -1632,6 +1676,19 @@ class ReadExcel(ReadOp):
                 raise ValueError(msg)
             return value
 
+        @model_validator(mode="before")
+        @classmethod
+        def _one_text_type(cls, data: Any) -> Any:
+            """`str`, `string[pyarrow]` -> `string`: with PyArrow they are all the same."""
+            if (
+                isinstance(data, dict)
+                and data.get("dtype_backend", "pyarrow") == "pyarrow"
+                and isinstance(dtype := data.get("dtype"), dict)
+            ):
+                types = {k: "string" if v in _TEXT_TYPES else v for k, v in dtype.items()}
+                return {**data, "dtype": types}
+            return data
+
         @model_validator(mode="after")
         def _check_excel_combinations(self) -> ReadExcel.Params:
             if self.nrows is not None and self.skipfooter > 0:
@@ -1642,6 +1699,79 @@ class ReadExcel(ReadOp):
     @classmethod
     def available(cls) -> bool:
         return bool(probe.available_excel_engines())
+
+    @classmethod
+    def call_args(cls, params: Any) -> tuple[list[Any], dict[str, Any]]:
+        """Text types as `converters` with PyArrow.
+
+        pandas applies `dtype` after the conversion to Arrow, which fails for a column with
+        a number first and text further down; converters come before it.
+        """
+        args, kwargs = super().call_args(params)
+        types = params.dtype
+        if params.dtype_backend == "pyarrow" and isinstance(types, dict):
+            text = [name for name, dtype in types.items() if dtype == "string"]
+            if text:
+                kwargs["dtype"] = {k: v for k, v in types.items() if v != "string"}
+                if not kwargs["dtype"]:
+                    del kwargs["dtype"]
+                numbered = params.header is None and not params.names
+                kwargs["converters"] = {_header_label(k, numbered=numbered): str for k in text}
+        return args, kwargs
+
+    @classmethod
+    def literal_args(cls, call: ast.Call, skip: int = 0) -> tuple[list[Any], dict[str, Any]] | None:
+        """The call's arguments, `converters={"a": str}` as text types (see `call_args`)."""
+        converters = next((kw.value for kw in call.keywords if kw.arg == "converters"), None)
+        if converters is None:
+            return super().literal_args(call, skip)
+        others = [kw for kw in call.keywords if kw.arg != "converters"]
+        found = super().literal_args(ast.Call(call.func, call.args, others), skip)
+        if (
+            found is None
+            or found[1].get("dtype_backend") != "pyarrow"
+            or not isinstance(converters, ast.Dict)
+            or not converters.keys
+            or not all(isinstance(v, ast.Name) and v.id == "str" for v in converters.values)
+        ):
+            return None
+        kwargs = found[1]
+        types = kwargs.get("dtype", {})
+        numbered = kwargs.get("header", 0) is None and not kwargs.get("names")
+        names = [k.value if isinstance(k, ast.Constant) else None for k in converters.keys]
+        if (
+            not isinstance(types, dict)
+            or not all(type(name) in (str, int) for name in names)
+            or any(_header_label(str(name), numbered=numbered) != name for name in names)
+            or any(str(name) in types for name in names)
+            or any(dtype in _TEXT_TYPES for dtype in types.values())
+        ):
+            return None
+        kwargs["dtype"] = {**types, **{str(name): "string" for name in names}}
+        return found
+
+    @classmethod
+    def apply(cls, params: Params, *inputs: Frame) -> Frame:
+        try:
+            return super().apply(params, *inputs)
+        except pa.ArrowException as e:
+            args, kwargs = cls.call_args(params)
+            for name in ("dtype", "converters", "dtype_backend"):
+                kwargs.pop(name, None)
+            raw = pd.read_excel(*args, **kwargs, dtype=object)
+            labels = [name for name, column in raw.items() if probe.number_then_text(column)]
+            if not labels:
+                raise
+            mixed = [str(name) for name in labels]
+            if params.header is not None and not all(isinstance(name, str) for name in labels):
+                msg = (
+                    f"columns with numbers and text: {', '.join(mixed)}. A header that is a number "
+                    "or a date cannot have a type: set the column names, then the type to text"
+                )
+                raise base.OpError(msg) from e
+            types = json.dumps(dict.fromkeys(mixed, "string"), ensure_ascii=False)
+            msg = f"columns with numbers and text: set their type to text (Column types: {types})"
+            raise base.OpError(msg) from e
 
     @classmethod
     def apply_head(cls, params: Params, n: int, *inputs: Frame) -> Frame | None:
@@ -2059,13 +2189,27 @@ class InlineData(base.Op):
                 for k, col in data.items()
             }
 
+    @staticmethod
+    def _table(data: dict[str, list[Any]]) -> dict[str, list[Any]]:
+        """`data` with `pd.NA` as the missing values next to long whole numbers.
+
+        With None, pandas builds the column from floats, which round numbers above 2**53.
+        """
+        return {
+            name: [pd.NA if v is None else v for v in column]
+            if any(type(v) is int and abs(v) > _EXACT_FLOAT_INTEGERS for v in column)
+            and all(v is None or type(v) is int for v in column)
+            else column
+            for name, column in data.items()
+        }
+
     @classmethod
     def apply(cls, params: Params, *inputs: Frame) -> Frame:
-        return pd.DataFrame(params.data).convert_dtypes(dtype_backend="pyarrow")
+        return pd.DataFrame(cls._table(params.data)).convert_dtypes(dtype_backend="pyarrow")
 
     @classmethod
     def to_code(cls, params: Params, inputs: Sequence[str], output: str) -> str:
-        data = base.literal(params.data)
+        data = base.literal(cls._table(params.data))
         return f'{output} = pd.DataFrame({data}).convert_dtypes(dtype_backend="pyarrow")'
 
     @classmethod
@@ -2083,8 +2227,18 @@ class InlineData(base.Op):
             and len(value.func.value.args) == 1
         ):
             return None
+        table = copy.deepcopy(value.func.value.args[0])
+        missing = 0
+        for node in ast.walk(table):
+            if isinstance(node, ast.List):
+                found = [base.dotted_name(item) == "pd.NA" for item in node.elts]
+                node.elts = [ast.Constant(None) if na else v for na, v in zip(found, node.elts)]
+                missing += sum(found)
         try:
-            data = base.literal_value(value.func.value.args[0])
+            data = base.literal_value(table)
         except ValueError:
             return None
-        return base.Match(cls.Params(data=data), (), output)
+        params = cls.Params(data=data)
+        if missing:  # as `_table` writes it, not the user's own
+            return series.confirm(cls, params, (), output, stmt)
+        return base.Match(params, (), output)

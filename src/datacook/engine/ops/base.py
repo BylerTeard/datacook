@@ -405,6 +405,10 @@ def literal(value: Any) -> str:  # noqa: PLR0911
             return "{" + ", ".join(f"{literal(k)}: {literal(v)}" for k, v in value.items()) + "}"
         case float() if math.isnan(value) or math.isinf(value):
             return f'float("{value}")'
+        case type():  # `str` as a converter
+            return value.__name__
+        case _ if value is pd.NA:
+            return "pd.NA"
         case _:
             return repr(value)
 

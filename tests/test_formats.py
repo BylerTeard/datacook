@@ -11,7 +11,7 @@ import pytest
 
 from datacook.engine import Session, parser, project
 from datacook.engine.formats import FormatRegistry, WriteJson
-from datacook.engine.ops import rows, sources
+from datacook.engine.ops import default_ops, rows, sources
 
 
 @pytest.fixture
@@ -238,7 +238,7 @@ def test_reader_code_roundtrip(session: Session) -> None:
             compression="gzip",
             encoding_errors="replace",
             engine="python",
-            low_memory=False,
+            low_memory=True,
             float_precision="round_trip",
             dtype={"c1": "string"},
         ),
@@ -304,7 +304,9 @@ def test_reader_code_roundtrip(session: Session) -> None:
     ]:
         node = session.add(record)
         assert parser.parse(session.code([node.id]), session.registry).records == [record]
-    assert 'pd.read_csv("x.csv", sep=";", decimal=",", dtype_backend="pyarrow")' in session.code()
+    assert 'pd.read_csv("x.csv", header=1, dtype_backend="pyarrow", low_memory=False)' in (
+        session.code()
+    )
 
 
 def test_read_csv_advanced_options_apply_matches_code(
@@ -498,7 +500,7 @@ def test_reader_validation_and_compression_matching(
         'df = pd.read_csv("x.csv", dtype_backend="pyarrow").rename(columns=str)\n'
     )
     parsed = parser.parse(code, session.registry)
-    assert parsed.records[1].op_id == "custom_code"
+    assert [r.op_id for r in parsed.records] == ["read_csv", "read_csv", "custom_code"]
 
 
 def test_zero_still_means_none_for_skiprows_and_indent() -> None:
@@ -507,3 +509,40 @@ def test_zero_still_means_none_for_skiprows_and_indent() -> None:
     assert sources.ReadExcel.Params(path="x.xlsx", skiprows=0).skiprows is None
     assert sources.ReadClipboard.Params(skiprows=0).skiprows is None
     assert WriteJson.Params(indent=0).indent is None
+
+
+def test_csv_columns_have_one_type_in_large_files(session: Session, tmp_path: pathlib.Path) -> None:
+    """Pandas reads in parts by default: numbers in one, text in the next."""
+    path = tmp_path / "zip.csv"
+    path.write_text("zip,n\n" + "00001,1\n" * 300_000 + "N/K,1\n", encoding="utf-8")
+    node = session.add(sources.ReadCsv.record(path=str(path)))
+    zips = session.materialize(node.id)["zip"]
+    assert str(zips.dtype) == "string[pyarrow]"
+    assert zips.unique().tolist() == ["00001", "N/K"]
+
+
+@pytest.mark.parametrize(
+    ("options", "low_memory"),
+    [
+        ("", True),  # pandas' own default
+        (", low_memory=False", False),
+        (', engine="python"', False),  # only the C parser knows the argument
+        (', engine="python", low_memory=True', True),
+        (', sep="::"', False),
+        (r', sep="\\s+"', True),
+        (', engine="pyarrow"', False),
+        (", skipfooter=1", False),
+    ],
+)
+def test_csv_low_memory_in_code(options: str, low_memory: bool) -> None:
+    code = f'df = pd.read_csv("x.csv"{options})'
+    (record,) = parser.parse(code, default_ops()).records
+    assert record.params.model_dump()["low_memory"] is low_memory
+    assert sources.ReadCsv.to_code(record.params, (), "df") == code
+
+
+@pytest.mark.parametrize("options", [{"sep": None}, {"sep": "::"}, {"skipfooter": 1}])
+def test_csv_python_parser_fallback(tmp_path: pathlib.Path, options: dict[str, object]) -> None:
+    path = tmp_path / "x.csv"
+    path.write_text("a::b\n1::2\n3::4\n", encoding="utf-8")
+    assert len(sources.ReadCsv.apply(sources.ReadCsv.Params(path=str(path), **options)))  # ty: ignore[invalid-argument-type]

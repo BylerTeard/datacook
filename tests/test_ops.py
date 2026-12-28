@@ -10,7 +10,17 @@ import pydantic
 import pytest
 
 from datacook.engine import default_ops, parser
-from datacook.engine.ops import OpError, OpRecord, base, code, combine, missing, rows, timeseries
+from datacook.engine.ops import (
+    OpError,
+    OpRecord,
+    base,
+    code,
+    combine,
+    missing,
+    rows,
+    stats,
+    timeseries,
+)
 from tests import op_cases_text_time
 from tests.op_cases import CASES
 
@@ -19,6 +29,7 @@ if TYPE_CHECKING:
     from datacook.engine.ops import Op
 
 
+FLOATS = 'column.astype("Float64").astype(column.head(0).mul(1.0).dtype)'
 GOLDEN = {
     "select_columns": 'df = df[["s", "k"]]',
     "drop_columns": 'df = df.drop(columns=["i"])',
@@ -34,7 +45,7 @@ GOLDEN = {
     "fill_missing_fraction": (
         "df = df.copy(deep=False)\n"
         'for name, column in df[["x", "i"]].select_dtypes("integer").items():\n'
-        "    df[name] = column.mul(1.0)\n"
+        f"    df[name] = {FLOATS}\n"
         'df = df.fillna({"x": 0.5, "i": 1.5})'
     ),
     "ffill": "df = df.ffill()",
@@ -124,14 +135,14 @@ GOLDEN = {
     "clip_fraction": (
         "df = df.copy(deep=False)\n"
         'for name, column in df[["x", "i"]].select_dtypes("integer").items():\n'
-        "    df[name] = column.mul(1.0)\n"
+        f"    df[name] = {FLOATS}\n"
         'df[["x", "i"]] = df[["x", "i"]].clip(lower=2.5, upper=35.5)'
     ),
     "replace_values": "df = df.replace(3.0, 0.0)",
     "replace_values_fraction": (
         "df = df.copy(deep=False)\n"
         'for name, column in df[["i"]].select_dtypes("integer").items():\n'
-        "    df[name] = column.mul(1.0)\n"
+        f"    df[name] = {FLOATS}\n"
         'df = df.replace({"i": [10, 20]}, 15.5)'
     ),
     "replace_values_missing": 'df = df.replace({"s": ["a", "d"]}, pd.NA)',
@@ -139,14 +150,14 @@ GOLDEN = {
     "fill_statistic": (
         "df = df.copy(deep=False)\n"
         'for name, column in df[["x"]].select_dtypes("integer").items():\n'
-        "    df[name] = column.mul(1.0)\n"
+        f"    df[name] = {FLOATS}\n"
         'df = df.fillna(df[["x"]].median())'
     ),
     "fill_statistic_mode": 'df = df.fillna({c: df[c].mode().get(0) for c in ["s"]})',
     "fill_statistic_mean": (
         "df = df.copy(deep=False)\n"
         'for name, column in df[["x", "i"]].select_dtypes("integer").items():\n'
-        "    df[name] = column.mul(1.0)\n"
+        f"    df[name] = {FLOATS}\n"
         'df = df.fillna(df[["x", "i"]].mean())'
     ),
     "fill_statistic_max": 'df = df.fillna(df[["i"]].max())',
@@ -220,7 +231,7 @@ GOLDEN = {
     "pivot_fill_fraction": (
         "df = df.copy(deep=False)\n"
         'for name, column in df[["i"]].select_dtypes("integer").items():\n'
-        "    df[name] = column.mul(1.0)\n"
+        f"    df[name] = {FLOATS}\n"
         "df = df.pivot_table(\n"
         '    index=["s"],\n'
         '    columns="k",\n'
@@ -245,10 +256,16 @@ GOLDEN = {
         'df = df.set_index("s").transpose().reset_index(names="field")'
         ".rename(columns=str).rename_axis(columns=None)"
     ),
-    "describe": 'df = df.describe().reset_index(names="statistic")',
-    "describe_all": 'df = df[["x", "s"]].describe(include="all").reset_index(names="statistic")',
+    "describe": f'df = df{stats.LONG_INTEGERS}.describe().reset_index(names="statistic")',
+    "describe_all": (
+        f'df = df[["x", "s"]]{stats.LONG_INTEGERS}.describe(\n'
+        '    include="all",\n'
+        ').reset_index(names="statistic")'
+    ),
     "describe_percentiles": (
-        'df = df.describe(percentiles=[0.1, 0.9]).reset_index(names="statistic")'
+        f"df = df{stats.LONG_INTEGERS}.describe(\n"
+        "    percentiles=[0.1, 0.9],\n"
+        ').reset_index(names="statistic")'
     ),
     "var": (
         "df = df.var(\n"

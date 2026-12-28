@@ -23,18 +23,19 @@ title>` + the comment) and a code cell; no outputs, kernel python3, `indent=1`.
 
 **Import** (`read`, `parse`): marimo files (detected by `marimo.App(`), `.ipynb`, py:percent
 scripts (`# %%` cells) and plain scripts. The cells are joined into one script (marimo's
-`_` locals renamed back; leading imports, the expressions ending a cell that only show a
-value (`df`, `df.head()`) and IPython `%` / `!` lines dropped) and read by the script
-parser (`parser.parse`): recognised code becomes op steps, anything else "Custom code"
+`_` locals renamed back; leading imports put before the cell, the expressions ending a cell
+that only show a value (`df`, `df.head()`) and IPython `%` / `!` lines dropped) and read by
+the script parser (`parser.parse`): recognised code becomes op steps, anything else "Custom code"
 steps (on `df`, as in scripts). The label comment (marimo, percent cell titles) or a
 markdown heading before a code cell names its step, the other markdown text is the step's
-comment. Imported code is not approved: callers check `trust.code_steps` like for a
-project file.
+comment (of a cell without a step: the next one's). Imported code is not approved: callers
+check `trust.code_steps` like for a project file.
 """
 
 import ast
 import builtins
 from dataclasses import dataclass
+import itertools
 import keyword
 import re
 import textwrap
@@ -666,6 +667,14 @@ def _shows_value(stmt: ast.stmt) -> bool:
     )
 
 
+def _leading_imports(text: str) -> str:
+    """The imports at the start of a code cell (`_clean_code` drops them), one per line."""
+    tree = _try_parse(text.strip("\n"))
+    body = tree.body if tree is not None else []
+    imports = itertools.takewhile(lambda s: isinstance(s, (ast.Import, ast.ImportFrom)), body)
+    return "\n".join(map(ast.unparse, imports))
+
+
 def _clean_code(text: str) -> str:
     """A code cell's statements: leading imports and final `_shows_value` expressions dropped.
 
@@ -737,6 +746,9 @@ def parse(
             label = heading or label
             comments += [rest] if rest else []
             continue
+        if imports := _leading_imports(cell.text):
+            parts.append(imports)
+            line += imports.count("\n") + 2
         code = _clean_code(cell.text)
         if not code.strip():
             continue
@@ -758,15 +770,13 @@ def parse(
                 raise NotebookError(msg) from e
         raise NotebookError(e.message) from e
     result: list[ImportedStep] = []
-    seen: set[int] = set()
+    texts: list[str] = []
     for step in parsed.steps:
-        comment = None
-        for index, (first, last, _cell, cell_comment) in enumerate(ranges):
-            if first <= step.lineno <= last:
-                if index not in seen:
-                    seen.add(index)
-                    comment = cell_comment
-                break
+        while ranges and ranges[0][0] <= step.lineno:  # also of cells without a step
+            if cell_comment := ranges.pop(0)[3]:
+                texts.append(cell_comment)
+        comment = "\n\n".join(texts) or None
+        texts.clear()
         result.append(ImportedStep(step.record, step.parents, step.name, comment))
     return result
 

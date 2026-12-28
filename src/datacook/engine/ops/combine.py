@@ -148,8 +148,12 @@ class Merge(base.CallOp):
     method = "merge"
 
     class Params(base.Params):
-        how: Literal["inner", "left", "right", "outer", "cross"] = Field(
-            "inner", title=N_("Join type")
+        how: Literal["inner", "left", "right", "outer", "cross", "left_anti", "right_anti"] = Field(
+            "inner",
+            title=N_("Join type"),
+            description=N_(
+                "left_anti / right_anti: the rows of one table without a match in the other."
+            ),
         )
         on: list[str] | None = Field(
             None,
@@ -166,6 +170,28 @@ class Merge(base.CallOp):
         )
         suffixes: tuple[str, str] = Field(("_x", "_y"), title=N_("Suffixes"))
         indicator: bool = Field(False, title=N_("Add indicator column"))
+        indicator_name: str = Field(
+            "",
+            title=N_("Name of the indicator column"),
+            description=N_("Empty: _merge"),
+            json_schema_extra={"when": {"indicator": [True]}},
+        )
+
+    @classmethod
+    def call_args(cls, params: Any) -> tuple[list[Any], dict[str, Any]]:
+        args, kwargs = super().call_args(params)
+        name = kwargs.pop("indicator_name", "")
+        if name and params.indicator:
+            kwargs["indicator"] = name
+        return args, kwargs
+
+    @classmethod
+    def params_from_call(cls, args: list[Any], kwargs: dict[str, Any]) -> base.Params | None:
+        if "indicator_name" in kwargs:
+            return None
+        if isinstance(name := kwargs.get("indicator"), str):  # "" adds no column
+            kwargs |= {"indicator": bool(name), "indicator_name": name}
+        return super().params_from_call(args, kwargs)
 
     @classmethod
     def apply(cls, params: Params, *inputs: Frame) -> Frame:

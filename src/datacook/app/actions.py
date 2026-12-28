@@ -12,7 +12,7 @@ Steps menu, the palette, the operations panel's tree (`docks/params.py`) and a c
 "Transform" menu in the data view (`column_menu`: the ops `engine.ops.base.column_target`
 can start from one column of its kind, with the column filled in). `blocker()` says why
 an op cannot start now (the panel shows it); added steps are remembered in
-`AppSettings.recent_ops` (newest first, `RECENT_LIMIT`).
+`AppSettings.recent_ops` (newest first, `MAX_RECENT_OPS`).
 """
 
 import logging
@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 from prettyqt import custom_widgets, iconprovider
 from prettyqt.qt import QtCore, QtGui, QtWidgets
 
+from datacook.app.settings import MAX_RECENT_OPS
 from datacook.app.widgets.tablechooser import TableChooser
 from datacook.engine import categories, frames
 from datacook.engine.ops.base import column_target
@@ -59,8 +60,6 @@ CATEGORY_ORDER = (
     categories.CODE,
 )
 """Order of the category submenus of the Steps menu (and the operations panel's groups)."""
-RECENT_LIMIT = 8
-"""Op ids kept in `AppSettings.recent_ops`."""
 
 
 def ops_by_category(ops: Iterable[type[Op]]) -> list[type[Op]]:
@@ -293,7 +292,7 @@ class OpActions(QtCore.QObject):
     def record_recent(self, op_id: str) -> None:
         """Put `op_id` first in `AppSettings.recent_ops` (saved with the settings)."""
         recent = self.app.state.settings.recent_ops
-        new = (op_id, *(i for i in recent if i != op_id))[:RECENT_LIMIT]
+        new = (op_id, *(i for i in recent if i != op_id))[:MAX_RECENT_OPS]
         if new != recent:
             self.app.state.update_settings(recent_ops=new)
 
