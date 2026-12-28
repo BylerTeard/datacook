@@ -14,7 +14,7 @@ import json
 import pathlib
 from typing import TYPE_CHECKING, Any
 
-from datacook.engine import trust
+from datacook.engine import files, trust
 from datacook.engine.plots import PlotRecord
 
 
@@ -99,7 +99,7 @@ def dumps(session: Session) -> str:
 
 
 def save(session: Session, path: str | pathlib.Path) -> None:
-    pathlib.Path(path).write_text(dumps(session) + "\n", encoding="utf-8")
+    files.write_text(path, dumps(session) + "\n", errors="backslashreplace")
 
 
 def read(path: str | pathlib.Path) -> Any:

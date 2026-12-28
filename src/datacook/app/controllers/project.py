@@ -281,7 +281,7 @@ class ProjectController(QtCore.QObject):
     def _write_project(self, path: pathlib.Path) -> bool:
         try:
             project.save(cast("Session", self.app.session), path)
-        except OSError as e:
+        except (OSError, ValueError) as e:
             self.app.notify(
                 str(_("Cannot save {path}: {error}")).format(path=path, error=e), "error"
             )
