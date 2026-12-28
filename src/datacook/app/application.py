@@ -98,12 +98,13 @@ def set_language(app: AppController, language: str | None) -> None:
 
 
 def choose_language(app: AppController, language: str | None) -> None:
-    """User choice (View > Language): store it in the settings file, then switch.
+    """User choice (View > Language): switch, and store it in the settings file.
 
     `None` = system default (stored as None, resolved with `system_language()`).
     """
-    app.state.update_settings(language=language).save()
+    app.state.update_settings(language=language)
     set_language(app, language or system_language())
+    app.save_settings()
 
 
 def retranslate_forms(window: QtWidgets.QWidget) -> None:
@@ -236,7 +237,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     guithreadgc.enable()  # cyclic gc only on the GUI thread, see the module docstring
     QtGui.QGuiApplication.setWindowIcon(app_icon())
     window = create_window()
-    window.app.state.settings_changed.connect(lambda settings: settings.save())  # recent files
+    window.app.state.settings_changed.connect(lambda _settings: window.app.save_settings())
     window.show()
     tune_interpreter()
     # Qt removes the options it handles (-style, ...) from the QApplication's arguments

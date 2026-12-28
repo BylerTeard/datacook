@@ -1152,6 +1152,13 @@ msgstr "Exporte abbrechen"
 msgid "Still exporting: {names}"
 msgstr "Export läuft noch: {names}"
 
+#: datacook/app/controllers/app.py:170
+#, python-brace-format
+msgid "The settings cannot be saved and are lost at the next start: {error}"
+msgstr ""
+"Die Einstellungen können nicht gespeichert werden und gehen beim nächsten "
+"Start verloren: {error}"
+
 #: datacook/app/docks/agentchat.py:57
 msgid ""
 "Chatting with an AI agent needs the extra 'agents':\n"

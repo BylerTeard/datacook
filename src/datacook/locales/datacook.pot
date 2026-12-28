@@ -1110,6 +1110,11 @@ msgstr ""
 msgid "Still exporting: {names}"
 msgstr ""
 
+#: datacook/app/controllers/app.py:170
+#, python-brace-format
+msgid "The settings cannot be saved and are lost at the next start: {error}"
+msgstr ""
+
 #: datacook/app/docks/agentchat.py:57
 msgid ""
 "Chatting with an AI agent needs the extra 'agents':\n"
