@@ -4,8 +4,9 @@ Two prettyqt.dataframes `DataFrameViewer`s, each bound once to a view slot's lon
 (`app.nodes.slot.holder`, `app.preview.slot.holder`); `app.state.display` picks which one
 is shown. The view never calls `set_df`: the controllers own the frames. Slot states other
 than "ready" show an overlay (prettyqt `MessageOverlay`: "computing…", "recomputing…",
-"Not in memory — Recompute", errors with "Go to step"; a step whose code from a file did not
-run yet: "Code not run yet" with "Check code…" = `app.code_review_requested`).
+"Not in memory — Recompute"). Failed steps offer "Retry" and "Edit step…", plus "Go to step"
+for an error in an ancestor. Steps awaiting code review show "Code not run yet" with
+"Check code…" (`app.code_review_requested`).
 
 Two bars (prettyqt `InfoBar`) above the table: while a preview is open, "Preview — not
 applied yet" with Apply / Discard (`app.preview.commit()` / `cancel()`); Enter / Esc do the
@@ -543,6 +544,8 @@ class DataView(QtWidgets.QWidget):
             if failing is not None and failing != slot.node_id:
                 buttons.append((str(_("Go to step")), lambda: self._go_to(failing)))
             buttons.append((str(_("Retry")), self.app.nodes.recompute))
+            if failing is not None:
+                buttons.append((str(_("Edit step…")), lambda: self._edit_step(failing)))
         page.overlay.show_message(title, str(slot.error or ""), buttons, kind="error")
 
     def _show_blocked(self, page: SlotPage, failing: str | None) -> None:
@@ -563,6 +566,10 @@ class DataView(QtWidgets.QWidget):
     def _go_to(self, nid: str) -> None:
         if nid in self.app.session:
             self.app.state.current = nid
+
+    def _edit_step(self, nid: str) -> None:
+        if nid in self.app.session:
+            self.app.preview.start_edit(nid)
 
     def _shape_text(self, slot: ViewSlot) -> str:
         parts = []
