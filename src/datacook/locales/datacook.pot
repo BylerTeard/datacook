@@ -5074,6 +5074,23 @@ msgstr ""
 msgid "Try to convert axis labels to suitable dtypes."
 msgstr ""
 
+#: datacook/engine/ops/sources.py:1247
+msgid "Convert dates"
+msgstr ""
+
+#: datacook/engine/ops/sources.py:1249
+msgid ""
+"Enter true, false or a JSON list of column names, e.g. [\"created_at\"]."
+msgstr ""
+
+#: datacook/engine/ops/sources.py:1259
+msgid "Infer dates from column names"
+msgstr ""
+
+#: datacook/engine/ops/sources.py:1261
+msgid "Turn off to convert only the listed columns, regardless of their names."
+msgstr ""
+
 #: datacook/engine/ops/sources.py:897
 msgid "Time unit for epoch timestamps (Auto detects automatically)."
 msgstr ""
@@ -5090,6 +5107,10 @@ msgstr ""
 msgid ""
 "JSON parser backend (PyArrow keeps every digit of whole numbers; it reads "
 "records and JSON lines)."
+msgstr ""
+
+#: datacook/engine/ops/sources.py:1321
+msgid "Choose the ujson parser engine to change date conversion."
 msgstr ""
 
 #: datacook/engine/ops/sources.py:951

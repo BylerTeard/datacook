@@ -267,6 +267,50 @@ def test_params_form_retranslates_to_german(qtbot) -> None:
         i18n.set_language(None)
 
 
+def test_reader_dialog_controls_json_date_columns(
+    real_app: AppController, tmp_path: pathlib.Path, qtbot
+) -> None:
+    path = tmp_path / "events.json"
+    path.write_text(
+        '[{"modified": 31536001, "created_at": "2024-01-01T10:00:00"}]', encoding="utf-8"
+    )
+    dialog = ReaderDialog(real_app, sources.ReadJson, str(path))
+    qtbot.addWidget(dialog)
+    try:
+        qtbot.waitUntil(lambda: dialog.viewer.holder.df is not None, timeout=5000)
+        form = dialog.form
+        dates = form.get_editor("convert_dates")
+        defaults = form.get_editor("keep_default_dates")
+        assert isinstance(dates, NullableJsonEditor)
+        assert dates.get_value() is True
+        assert defaults.isChecked()
+        dates.setText('["created_at"]')
+        defaults.setChecked(False)
+        qtbot.waitUntil(
+            lambda: (
+                dialog.viewer.holder.df is not None
+                and dialog.viewer.holder.df["modified"].tolist() == [31536001]
+            ),
+            timeout=5000,
+        )
+        assert dialog.viewer.holder.df["created_at"].tolist() == [pd.Timestamp("2024-01-01 10:00")]
+        assert form.get_section(MORE_OPTIONS).get_modified_count() == 2
+        params = dialog.params()
+        assert isinstance(params, sources.ReadJson.Params)
+        assert params.convert_dates == ["created_at"]
+        assert not params.keep_default_dates
+        for invalid in ("", "yes"):
+            dates.setText(invalid)
+            assert dialog.params() is None
+            assert "true, false" in form.get_errors()["convert_dates"]
+        dates.setText("false")
+        params = dialog.params()
+        assert isinstance(params, sources.ReadJson.Params)
+        assert params.convert_dates is False
+    finally:
+        dialog.stop()
+
+
 def test_reader_dialog_auto_detects_json_and_compressed_csv(
     real_app: AppController, tmp_path: pathlib.Path, qtbot
 ) -> None:

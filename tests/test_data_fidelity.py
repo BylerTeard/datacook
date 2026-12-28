@@ -53,6 +53,61 @@ def compute(session: Session, record: OpRecord, *parents: Any) -> pd.DataFrame:
 
 # --- JSON import --------------------------------------------------------------------------
 
+
+@pytest.mark.parametrize("lines", [False, True])
+def test_json_converts_only_the_requested_dates(
+    session: Session, tmp_path: pathlib.Path, lines: bool
+) -> None:
+    rows = [
+        {"response_time": 40000000, "modified": 31536001, "created_at": "2024-01-01T10:00:00"},
+        {"response_time": 50000000, "modified": 31536002, "created_at": "2024-01-02T10:00:00"},
+    ]
+    path = tmp_path / ("events.jsonl" if lines else "events.json")
+    text = "\n".join(map(json.dumps, rows)) if lines else json.dumps(rows)
+    path.write_text(text, encoding="utf-8")
+    record = sources.ReadJson.record(
+        path=str(path), lines=lines, convert_dates=["created_at"], keep_default_dates=False
+    )
+    result = compute(session, record)
+    assert result["response_time"].tolist() == [40000000, 50000000]
+    assert result["modified"].tolist() == [31536001, 31536002]
+    assert result["created_at"].tolist() == [pd.Timestamp(row["created_at"]) for row in rows]
+    if lines:
+        pd.testing.assert_frame_equal(sources.ReadJson.apply_head(record.params, 1), result.head(1))
+
+
+def test_json_date_defaults_keep_existing_project_code(session: Session) -> None:
+    step = {"id": "a", "op": "read_json", "params": {"path": "x.json"}, "parents": []}
+    project.from_dict(session, {"format": project.FORMAT, "version": 1, "nodes": [step]})
+    params = session["a"].record.params
+    assert isinstance(params, sources.ReadJson.Params)
+    assert params.convert_dates is True
+    assert params.keep_default_dates is True
+    assert sources.ReadJson.to_code(params, [], "df") == (
+        'df = pd.read_json("x.json", dtype_backend="pyarrow").rename(columns=str)'
+    )
+
+
+def test_json_can_turn_off_date_conversion(session: Session, tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "events.json"
+    path.write_text(
+        '[{"modified": 31536001, "created_at": "2024-01-01T10:00:00"}]', encoding="utf-8"
+    )
+    result = compute(session, sources.ReadJson.record(path=str(path), convert_dates=False))
+    assert result["modified"].tolist() == [31536001]
+    assert result["created_at"].tolist() == ["2024-01-01T10:00:00"]
+
+
+@pytest.mark.parametrize("lines", [False, True])
+@pytest.mark.parametrize(
+    "options",
+    [{"convert_dates": False}, {"convert_dates": ["created_at"]}, {"keep_default_dates": False}],
+)
+def test_json_date_controls_require_ujson(lines: bool, options: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="ujson"):
+        sources.ReadJson.Params(path="events.json", engine="pyarrow", lines=lines, **options)
+
+
 REPLIES = [{"id": 1, "reply_to": None}, {"id": 2, "reply_to": SNOWFLAKE}, {"id": SNOWFLAKE}]
 
 

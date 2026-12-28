@@ -17,7 +17,7 @@ lazy import pathlib
 lazy import sqlite3
 lazy import textwrap
 
-from pydantic import Field, JsonValue, field_validator, model_validator
+from pydantic import Field, JsonValue, StrictBool, field_validator, model_validator
 lazy import pandas as pd
 lazy from pandas.io import common
 lazy import pyarrow as pa
@@ -1242,6 +1242,26 @@ class ReadJson(ReadOp):
             description=N_("Try to convert axis labels to suitable dtypes."),
             json_schema_extra={"choices": _OPTIONAL_BOOL_PRESETS, "section": base.MORE_OPTIONS},
         )
+        convert_dates: StrictBool | list[str] = Field(
+            True,
+            title=N_("Convert dates"),
+            description=N_(
+                'Enter true, false or a JSON list of column names, e.g. ["created_at"].'
+            ),
+            json_schema_extra={
+                "widget": "nullable_json",
+                "placeholder": 'true, false, ["created_at"]',
+                "section": base.MORE_OPTIONS,
+            },
+        )
+        keep_default_dates: StrictBool = Field(
+            True,
+            title=N_("Infer dates from column names"),
+            description=N_(
+                "Turn off to convert only the listed columns, regardless of their names."
+            ),
+            json_schema_extra={"section": base.MORE_OPTIONS},
+        )
         date_unit: DateUnit | None = Field(
             None,
             title=N_("Timestamp unit"),
@@ -1294,6 +1314,12 @@ class ReadJson(ReadOp):
             if self.nrows is not None and self.engine == "pyarrow":
                 msg = "nrows is not supported with the PyArrow JSON engine"
                 raise ValueError(msg)
+            if self.engine == "pyarrow" and (
+                self.convert_dates is not True or not self.keep_default_dates
+            ):
+                raise ValueError(
+                    str(_("Choose the ujson parser engine to change date conversion."))
+                )
             if self.reads_records:
                 unused = [
                     name
