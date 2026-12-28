@@ -21,7 +21,9 @@
 
 - **Close**: `close_requested()` (asked by the main window) offers Save / Discard / Cancel
   when the project has unsaved changes. Close, New and Open first ask about options that
-  were set in the open form but not applied (`PreviewController.may_discard`).
+  were set in the open form but not applied (`PreviewController.may_discard`), then wait for
+  exports that are still being written (`finish_exports`: a dialog with "Stop exports"); if
+  one of them fails, the project stays open.
 - **Code from files** (`engine.trust`, `app.trust`): a project with custom code the user
   has not approved (`AppSettings.trusted_code`) asks first (`ask_code_trust`: the code;
   Run code / Open without running / Cancel). Without running, its code steps are blocked in
@@ -95,6 +97,10 @@ class ProjectController(QtCore.QObject):
         self.formats = FormatRegistry(app.session.registry)
         self.path: pathlib.Path | None = None
         self._active_exports: set[pathlib.Path] = set()
+        """Files being written (also by a job that was cancelled while it ran)."""
+        self._exports: dict[str, pathlib.Path] = {}
+        """Job slot -> file of the exports whose end is not reported yet."""
+        self._failed_exports = 0
         # dialog hooks (replace in tests)
         self.confirm_discard: Callable[[], bool] = self._confirm_discard
         self.ask_save_changes: Callable[[], SaveChoice] = self._ask_save_changes
@@ -149,22 +155,21 @@ class ProjectController(QtCore.QObject):
         """Window close: True if it may close (saved, discarded or nothing to save)."""
         if not self.app.preview.may_discard():
             return False
-        if not self.dirty:
-            return True
-        match self.ask_save_changes():
-            case "save":
-                return self.save()
-            case "discard":
-                return True
-            case _:
-                return False
+        if self.dirty:
+            match self.ask_save_changes():
+                case "save":
+                    if not self.save():
+                        return False
+                case "cancel":
+                    return False
+        return self.finish_exports()
 
     def _may_replace(self) -> bool:
         """New / Open: asks about a changed form and unsaved changes."""
         return self.app.preview.may_discard() and (not self.dirty or self.confirm_discard())
 
     def new(self) -> bool:
-        if not self._may_replace():
+        if not self._may_replace() or not self.finish_exports():
             return False
         self.app.new_project()
         self._set_path(None)
@@ -188,8 +193,8 @@ class ProjectController(QtCore.QObject):
         choice: TrustChoice = "run"
         if not app_trust.is_trusted(self.app.state.settings, code):
             choice = self.ask_code_trust(code, path.name, True)
-            if choice == "cancel":
-                return False
+        if choice == "cancel" or not self.finish_exports():
+            return False
         self.app.new_project()
         try:
             # project files carry their node ids; opening is not an undoable step
@@ -508,25 +513,76 @@ class ProjectController(QtCore.QObject):
                 node_id,
             )
             return False
-        self._active_exports.add(resolved)
         session = cast("Session", self.app.session)
         slot = f"{EXPORT_SLOT}:{uuid.uuid4().hex}"
 
         def done(future: concurrent.futures.Future[Any]) -> None:
-            self._active_exports.discard(resolved)
+            del self._exports[slot]
             try:
                 future.result()
             except Exception as e:  # noqa: BLE001 - reported to the user
+                self._failed_exports += 1
                 msg = str(_("Export to {path} failed: {error}")).format(path=target, error=e)
                 self.app.notify(msg, "error", node_id)
                 return
             self.app.notify(str(_("Exported {path}")).format(path=target.name), node_id=node_id)
             self.exported.emit(target)
 
-        self.app.jobs.submit_view(
+        self._active_exports.add(resolved)
+        self._exports[slot] = target
+        job = self.app.jobs.submit_view(
             slot, writer.write, session, node_id, target, params, on_done=done
         )
+        if job.future is None:  # the app is closing
+            self._active_exports.discard(resolved)
+        else:  # on the worker, and also for a job that was cancelled
+            job.future.add_done_callback(lambda _f: self._active_exports.discard(resolved))
         return True
+
+    def running_exports(self) -> list[pathlib.Path]:
+        """The files that exports still have to write, in the order they were started."""
+        self._exports = {s: p for s, p in self._exports.items() if self.app.jobs.is_running(s)}
+        return list(self._exports.values())
+
+    def stop_exports(self) -> None:
+        """Drop the waiting exports (one that is being written is finished without a message)."""
+        names = ", ".join(path.name for path in self.running_exports())
+        for slot in self._exports:
+            self.app.jobs.cancel(slot)
+        self._exports.clear()
+        self.app.notify(str(_("Stopped exporting {names}")).format(names=names), "warning")
+
+    def finish_exports(self) -> bool:
+        """Wait for the exports, with a dialog to stop them; False: one of them failed."""
+        if not self.running_exports():
+            return True
+        failed = self._failed_exports
+        dialog = QtWidgets.QProgressDialog(self.parent_widget())
+        dialog.setObjectName("exports-dialog")
+        dialog.setWindowTitle("DataCook")
+        dialog.setWindowModality(QtCore.Qt.WindowModality.ApplicationModal)
+        dialog.setCancelButtonText(str(_("Stop exports")))
+        dialog.setRange(0, 0)
+        dialog.canceled.connect(self.stop_exports)
+        loop = QtCore.QEventLoop()
+        timer = QtCore.QTimer(dialog)
+
+        def check() -> None:
+            if not (paths := self.running_exports()):
+                loop.quit()
+                return
+            names = ", ".join(path.name for path in paths)
+            dialog.setLabelText(str(_("Still exporting: {names}")).format(names=names))
+
+        timer.timeout.connect(check)
+        timer.start(50)
+        check()
+        dialog.show()
+        loop.exec()
+        timer.stop()
+        dialog.canceled.disconnect(self.stop_exports)  # closing it cancels, too
+        dialog.deleteLater()
+        return self._failed_exports == failed
 
     def export_script(
         self, path: str | pathlib.Path | None = None, *, whole_tree: bool = False

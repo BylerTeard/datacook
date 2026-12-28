@@ -1096,6 +1096,20 @@ msgstr ""
 msgid "&Import notebook or script…"
 msgstr ""
 
+#: datacook/app/controllers/project.py:560
+#, python-brace-format
+msgid "Stopped exporting {names}"
+msgstr ""
+
+#: datacook/app/controllers/project.py:572
+msgid "Stop exports"
+msgstr ""
+
+#: datacook/app/controllers/project.py:584
+#, python-brace-format
+msgid "Still exporting: {names}"
+msgstr ""
+
 #: datacook/app/docks/agentchat.py:57
 msgid ""
 "Chatting with an AI agent needs the extra 'agents':\n"
