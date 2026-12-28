@@ -320,6 +320,29 @@ def test_choosing_the_gpu_renderer_draws_every_row_and_is_kept(qtbot, app, dock,
     assert dock.views["fastplotlib"].data is None  # cleared: no GPU memory held
 
 
+@pytest.mark.parametrize("limit", [1000, 100_000])
+def test_fine_zoom_keeps_both_ranges_on_pyqtgraph_until_fit(qtbot, app, dock, gpu, limit) -> None:
+    app.state.update_settings(gpu_plot_points=limit)
+    dock.set_backend("fastplotlib")
+    _drawn(qtbot, app, dock, "fastplotlib")
+    canvas = dock.view
+    assert canvas.data.exact == (limit > 50_000)
+    end = canvas.data.x_bounds[1]
+    x = (end - 120, end)  # 120 s in 700 pixels, float32 step at this offset: 0.25 s
+    y = canvas.data.y_bounds
+    canvas.view_changed.emit(View(700, 400, x, y))
+    assert dock.active_backend() is plotbackends.PYQTGRAPH
+    _drawn(qtbot, app, dock, "pyqtgraph")
+    assert dock.view.view().x_range == pytest.approx(x, abs=1e-5)
+    assert dock.view.view().y_range == pytest.approx(y, abs=1e-5)
+    assert not dock.view.data.exact
+    assert len(dock.view.data.layers[0].x) < 10  # only the zoomed minutes and their neighbours
+    assert canvas.data is None
+    assert app.state.settings.plot_backend == "fastplotlib"
+    dock.fit()
+    _drawn(qtbot, app, dock, "fastplotlib")
+
+
 def test_over_the_limit_the_gpu_renderer_gets_reduced_data(qtbot, app, dock, gpu) -> None:
     app.state.update_settings(gpu_plot_points=1000)
     dock.set_backend("fastplotlib")

@@ -75,8 +75,9 @@ with an ACP agent in the app); `all` = all of these; e.g.
 
 Experimental, and not part of `all`: `gpuplots`, a second Plot dock renderer on the GPU
 (fastplotlib), which draws every row of big lines and scatters. It needs a Vulkan / Metal /
-DirectX 12 adapter and is chosen under "Renderer". Positions are 32-bit: far from the start of
-a long axis points can be slightly off (up to a second in a year of data).
+DirectX 12 adapter and is chosen under "Renderer". When you zoom in far enough that one step
+between 32-bit coordinates spans more than a pixel, pyqtgraph takes over at the same zoom.
+Use "Fit" to return to the GPU.
 
 ## The app
 

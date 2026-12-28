@@ -39,7 +39,7 @@ from datacook.engine.plots import (
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from datacook.engine.plots import Layer, PlotData
+    from datacook.engine.plots import Layer, PlotData, View
 
 
 BAR_ALPHA = 0.8
@@ -107,6 +107,23 @@ def origin(data: PlotData) -> tuple[float, float]:
     ox = 0.0 if categorical or data.x_bounds is None else float(data.x_bounds[0])
     oy = 0.0 if isinstance(first, MatrixLayer) or data.y_bounds is None else float(data.y_bounds[0])
     return ox, oy
+
+
+def needs_fallback(data: PlotData, view: View) -> bool:
+    """Can a single float32 step span more than one pixel at this zoom?"""
+    ox, oy = origin(data)
+    for bounds, offset, pixels in ((view.x_range, ox, view.width), (view.y_range, oy, view.height)):
+        if bounds is None or pixels <= 0:
+            continue
+        low, high = bounds
+        # Spacing grows with distance from the origin. Check the far edge in view
+        # so the same zoom near the origin can stay on the GPU.
+        far = max(abs(low - offset), abs(high - offset))
+        if far >= float(np.finfo(np.float32).max):
+            return True
+        if (high - low) / pixels < float(np.spacing(np.float32(far))):
+            return True
+    return False
 
 
 def build(data: PlotData) -> GpuArrays:

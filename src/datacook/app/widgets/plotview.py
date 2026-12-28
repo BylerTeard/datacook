@@ -128,6 +128,10 @@ class PlotView(QtWidgets.QWidget):
         (x0, x1), (y0, y1) = self.view_box.viewRange()
         return View(width, height, (float(x0), float(x1)), (float(y0), float(y1)))
 
+    def set_ranges(self, x: tuple[float, float], y: tuple[float, float]) -> None:
+        """Keep the visible ranges of the GPU plot on a switch to pyqtgraph."""
+        self.view_box.setRange(xRange=x, yRange=y, padding=0)
+
     def resizeEvent(self, event: QtGui.QResizeEvent) -> None:  # noqa: N802
         super().resizeEvent(event)
         self._on_range_changed()  # more pixels: more detail
