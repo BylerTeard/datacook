@@ -29,7 +29,7 @@ View > "Colour numbers by value" and in the column header menu.
 
 import csv
 import io
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from prettyqt import iconprovider
 from prettyqt.custom_widgets import InfoBar, MessageOverlay
@@ -42,6 +42,7 @@ from datacook.app.docks.params import edit_key
 from datacook.app.slots import SlotState
 from datacook.app.state import SortSpec
 from datacook.app.uimodules import DockSpec
+from datacook.app.widgets.floatdigits import show_all_digits, viewer_model
 from datacook.app.widgets.startscreen import StartScreen
 from datacook.engine import frames
 from datacook.engine.ops import rows
@@ -83,6 +84,7 @@ class SlotPage(QtWidgets.QWidget):
         self.viewer = DataFrameViewer(slot.holder, sortable=False, sort_mode="permutation")
         self.viewer.setObjectName(f"viewer-{key}")
         model = self.model
+        show_all_digits(model)
         model.set_read_only(True)  # the frame is the cached one: never edit it in place
         model.set_color_values(view.app.state.settings.color_scale)
         layout = QtWidgets.QVBoxLayout(self)
@@ -111,7 +113,7 @@ class SlotPage(QtWidgets.QWidget):
 
     @property
     def model(self) -> DataFrameModel:
-        return cast("DataFrameModel", self.viewer.table_data.get_model(skip_proxies=True))
+        return viewer_model(self.viewer)
 
     def column_name(self, position: int) -> str | None:
         columns = self.model.column_info

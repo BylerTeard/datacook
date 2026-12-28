@@ -11,6 +11,7 @@ import pytest
 from datacook.app.docks.dataview import DataView
 from datacook.app.slots import SlotState
 from datacook.app.state import SortSpec
+from datacook.app.widgets.floatdigits import digits_for
 from datacook.engine import OpError
 from datacook.engine.ops import rows, sources
 from tests.app.conftest import check_invariant, drain, frame
@@ -311,3 +312,42 @@ def test_copy_of_one_cell_and_of_missing_values(
     )
     table.copy()
     assert clipboard.text() == "\nx"
+
+
+def test_floats_are_shown_with_all_their_digits(
+    view: DataView, app: AppController, fake: FakeSession
+) -> None:
+    """99999.99 and 100000.25 both looked like 100000.0."""
+    _root, a = _chain(app)
+    app.state.current = a
+
+    def shown(values: list[float], dtype: str) -> list[str]:
+        app.commands.edit_params(a, rows.Head.record(n=len(shown_before) + 3))
+        shown_before.append(dtype)
+        drain(app)
+        fake.complete(fake.pending(a)[0], pd.DataFrame({"x": pd.Series(values, dtype=dtype)}))
+        drain(app)
+        model = view.page.model
+        return [str(model.index(i, 0).data(QtCore.Qt.ItemDataRole.DisplayRole)) for i in range(4)]
+
+    shown_before: list[str] = []
+    amounts = [99999.99, 100000.25, 1234567.89, 0.1 + 0.2]
+    for dtype in ("float64", "double[pyarrow]"):
+        assert shown(amounts, dtype) == ["99999.99", "100000.25", "1234567.89", "0.3"]
+    for dtype in ("float32", "float[pyarrow]"):  # not the digits of the conversion
+        assert shown([0.1, 99999.99, 2.5, 3.0], dtype) == ["0.1", "99999.99", "2.5", "3.0"]
+    assert shown(amounts, "float64")[0] == "99999.99"
+
+
+@pytest.mark.parametrize(
+    ("dtypes", "digits"),
+    [
+        (["float64", "float32"], 15),
+        (["float[pyarrow]", "int64"], 7),
+        (["int64"], 15),
+        (["Float32", "string"], 7),
+    ],
+)
+def test_digits_of_a_frame(dtypes: list[str], digits: int) -> None:
+    df = pd.DataFrame({str(i): pd.Series([], dtype=d) for i, d in enumerate(dtypes)})  # ty: ignore[no-matching-overload]
+    assert digits_for(df) == digits

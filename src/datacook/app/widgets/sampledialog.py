@@ -6,6 +6,7 @@ from prettyqt.dataframes.pandaswidgets import DataFrameViewer
 from prettyqt.qt import QtCore, QtWidgets
 
 from datacook.app import style
+from datacook.app.widgets.floatdigits import show_all_digits, viewer_model
 from datacook.engine import Cancelled, OpRecord
 from datacook.engine.ops.sources import ReadVegaDataset, VegaDatasetInfo, vega_catalog
 from datacook.i18n import _
@@ -98,6 +99,7 @@ class SampleDatasetDialog(QtWidgets.QDialog):
 
         # --- right pane: live table preview --------------------------------------------
         self.viewer = DataFrameViewer(sortable=False)
+        show_all_digits(viewer_model(self.viewer))
 
         # --- footer: status + buttons --------------------------------------------------
         self.status = QtWidgets.QLabel()
