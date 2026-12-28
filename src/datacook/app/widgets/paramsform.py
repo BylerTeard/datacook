@@ -457,6 +457,14 @@ class ParamsForm(PydanticForm):
         editor: QtWidgets.QWidget | None = None,
     ) -> str:
         """The text of prettyqt, or ours for our editors ("Choose a column.")."""
+        # "Choose yes or no" misses the list form and neither word is a JSON boolean.
+        if (
+            isinstance(editor, NullableJsonEditor)
+            and spec is not None
+            and spec.name == "convert_dates"
+            and spec.info.description
+        ):
+            return self._tr(spec.info.description)
         # only errors of the field itself (or of a row cell): not of a value inside a
         # column map / list ("columns.a"), which is no empty field
         own = spec is not None and error["loc"][-1:] == (spec.name,)
