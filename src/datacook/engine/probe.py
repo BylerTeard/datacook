@@ -13,6 +13,7 @@ from collections import Counter
 import contextlib
 from dataclasses import dataclass
 import io
+import itertools
 import math
 import pathlib
 import re
@@ -110,6 +111,9 @@ class CsvDetection:
     timestamp_columns: tuple[str, ...] = ()
     """Columns whose sampled values are all ISO-8601 timestamps of one shape (e.g.
     `2024-05-01 13:45:00`, no UTC offsets): safe to parse as dates while reading."""
+    text_columns: tuple[str, ...] = ()
+    """Columns that `thousands` would turn into numbers although it separates no thousands in
+    them (`01.02.2024`, IP addresses, version numbers): to be read as text."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -692,6 +696,42 @@ def _detect_decimal(  # noqa: PLR0911
     return ".", None
 
 
+def _check_thousands(
+    rows: list[list[str]], header: int | str | None, decimal: str, thousands: str
+) -> tuple[str | None, tuple[str, ...]]:
+    """The thousands separator (None: do not use it) and the columns to read as text with it.
+
+    pandas removes the separator wherever that leaves a number, not only between groups of
+    three digits: `01.02.2024` becomes 1022024. Columns with such cells are read as text, also
+    those that hold other text (pandas infers the types of a large file part by part). This
+    takes a unique column name. The separator is dropped if a column without one would become
+    numbers throughout, or if no column needs the separator.
+    """
+    sep, point = re.escape(thousands), re.escape(decimal)
+    tail = rf"(?:{point}\d*)?(?:[eE][+-]?\d+)?"
+    number = re.compile(rf"[+-]?\d+{tail}")
+    group = r"\d{2,3}" if thousands == "," else r"\d{3}"  # also Indian lakhs: 12,34,567
+    # `0.00` is 0 with and without the separator
+    grouped = re.compile(rf"[+-]?(?:[1-9]\d{{0,2}}(?:{sep}{group})*{sep}\d{{3}}{tail}|0{sep}00+)")
+    data = rows if header is None else rows[1:]
+    names = [name or f"Unnamed: {i}" for i, name in enumerate(rows[0])]  # as pandas names them
+    if header is None or any(len(row) > len(names) for row in data):
+        names = []  # no header row, or the first column is the index
+    in_use = False
+    text: list[str] = []
+    for i, column in enumerate(itertools.zip_longest(*data, fillvalue="")):
+        cells = [cell for value in column if (cell := value.strip()) not in _NA_MARKERS]
+        numbers = [cell for cell in cells if number.fullmatch(cell.replace(thousands, ""))]
+        separated = [cell for cell in numbers if thousands in cell]
+        if all(grouped.fullmatch(cell) for cell in separated):
+            in_use = in_use or bool(separated)
+        elif i < len(names) and names.count(names[i]) == 1:
+            text.append(names[i])
+        elif len(numbers) == len(cells):
+            return None, ()
+    return (thousands, tuple(text)) if in_use else (None, ())
+
+
 def _is_data_like_cell(cell: str) -> bool:
     """True when `cell` looks unmistakably like a typed data value rather than a column header."""
     val = cell.strip()
@@ -850,6 +890,9 @@ def detect_csv(
 
     header = _detect_header(rows)
     decimal, thousands = _detect_decimal(rows, sep, has_header=header is not None)
+    text_columns: tuple[str, ...] = ()
+    if thousands is not None:
+        thousands, text_columns = _check_thousands(rows, header, decimal, thousands)
     return CsvDetection(
         encoding=encoding,
         sep=sep,
@@ -864,6 +907,7 @@ def detect_csv(
         index_col=index_col,
         compression=compression,
         timestamp_columns=_detect_timestamp_columns(rows, header),
+        text_columns=text_columns,
     )
 
 
@@ -1432,6 +1476,7 @@ def detected_params(detection: object) -> dict[str, Any]:
                 "compression": detection.compression,
                 # ISO timestamps as dates: the C parser keeps them as text otherwise
                 "parse_dates": list(detection.timestamp_columns) or None,
+                "dtype": dict.fromkeys(detection.text_columns, "string[pyarrow]") or None,
             }
         case JsonDetection():
             return {
