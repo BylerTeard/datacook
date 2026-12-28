@@ -130,6 +130,15 @@ def test_schema_prefers_exact_column_names(app, fake, schema_widget) -> None:
     schema_widget.table.selectRow(0)
     assert schema_widget.table.currentIndex().row() == 0
 
+    # A preview containing only the text label must not inherit the numeric selection.
+    app.preview.slot.show(None, pd.DataFrame({"1": [3]}))
+    app.state.display = "preview"
+    assert not schema_widget.table.currentIndex().isValid()
+    assert not schema_widget.hint.isHidden()
+    app.state.display = "node"
+    assert schema_widget.table.currentIndex().row() == 0
+    app.preview.slot.clear()
+
 
 @pytest.mark.parametrize("labels", [[1, 1], [1, True]])
 def test_schema_does_not_guess_duplicate_labels(app, fake, schema_widget, labels) -> None:
