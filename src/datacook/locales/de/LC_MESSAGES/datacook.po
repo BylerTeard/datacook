@@ -2969,6 +2969,10 @@ msgstr "PyArrow (empfohlen)"
 msgid "NumPy (nullable)"
 msgstr "NumPy (nullable)"
 
+#: datacook/engine/ops/base.py:661
+msgid "pandas default"
+msgstr "pandas-Standard"
+
 #: datacook/app/widgets/sampledialog.py:152
 msgid "Local"
 msgstr "Lokal"

@@ -2000,6 +2000,7 @@ class ReadVegaDataset(base.Op):
             return None
         if not isinstance(dataset, str) or not set(kwargs) <= {"dtype_backend"}:
             return None
+        kwargs.setdefault("dtype_backend", "numpy_nullable")  # pandas' default
         return base.Match(cls.Params(dataset=dataset, **kwargs), (), output)
 
 

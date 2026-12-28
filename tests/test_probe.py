@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import zipfile
 
 import pandas as pd
+import pytest
 
 from datacook.engine.probe import (
     detect_csv,
@@ -148,6 +149,51 @@ def test_detect_csv_preamble_skiprows_and_percent_comment(tmp_path: pathlib.Path
     assert d_m.skiprows == 2
     assert d_m.comment is None
     assert d_m.sep == ","
+
+
+@pytest.mark.parametrize(
+    ("text", "skiprows"),
+    [
+        (";a;b\n0;1,5;2,5\n1;2,5;3,5\n", None),  # `to_csv(sep=";", decimal=",")`
+        (";a\n0;1,5\n1;2,5\n", None),
+        ("# export\n;a;b\n0;1,5;2,5\n1;2,5;3,5\n", 1),
+        ("; export\n;a;b\n0;1;2\n1;2;3\n", 1),
+        (";a;b\n0;1,5;2,5\n1;2,5;3,5\n2;4,5;5,5\n3;4,5;5,5\nTotal: 4\n", None),
+    ],
+)
+def test_detect_csv_unnamed_index_header_is_not_a_comment(
+    tmp_path: pathlib.Path, text: str, skiprows: int | None
+) -> None:
+    path = tmp_path / "pandas.csv"
+    path.write_text(text, encoding="utf-8")
+    detected = detect_csv(path)
+    assert detected.sep == ";"
+    assert detected.decimal == ("," if "," in text else ".")
+    assert detected.skiprows == skiprows
+
+
+def test_detect_csv_semicolon_comments_above_semicolons_in_values(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "items.csv"
+    path.write_text("; comment 1\n; comment 2\n1,a;b,10\n2,c;d,20\n", encoding="utf-8")
+    detected = detect_csv(path)
+    assert (detected.sep, detected.skiprows) == (",", 2)
+
+
+@pytest.mark.parametrize(
+    ("block", "skiprows"),
+    [
+        ("# made by tool, v1, x\n# units mm\na,b,c\n", 2),
+        ("# export\n# a note, with, commas\n# v2\na,b,c\n", 3),
+        ("# export\n#a,b,c\n#int,int,int\n", 1),
+        ("#a,b,c\n#int,int,int\n", None),
+    ],
+)
+def test_detect_csv_full_width_comment_lines(
+    tmp_path: pathlib.Path, block: str, skiprows: int | None
+) -> None:
+    path = tmp_path / "items.csv"
+    path.write_text(f"{block}1,2,3\n4,5,6\n", encoding="utf-8")
+    assert detect_csv(path).skiprows == skiprows
 
 
 def test_detect_csv_whitespace_and_skipinitialspace(tmp_path: pathlib.Path) -> None:

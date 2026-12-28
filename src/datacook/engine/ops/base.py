@@ -656,10 +656,11 @@ class CallOp(Op):
 
 
 PANDAS_BACKEND_CHOICES: list[pydantic.JsonValue] = [
-    [None, N_("Default")],
     ["pyarrow", N_("PyArrow (recommended)")],
     ["numpy_nullable", N_("NumPy (nullable)")],
+    [None, N_("pandas default")],
 ]
+"""`None`: the call has no `dtype_backend`."""
 
 
 class DtypeBackendCall(CallOp):

@@ -178,6 +178,10 @@ def test_vega_dataset_reader(session: Session) -> None:
     pd.testing.assert_frame_equal(namespace["df"], result)
     assert parser.parse(code, session.registry).records == [record]
 
+    plain = "import vega_datasets\n\ndf = vega_datasets.data('cars').convert_dtypes()\n"
+    [imported] = parser.parse(plain, session.registry).records
+    assert imported.params.dtype_backend == "numpy_nullable"
+
 
 def test_clipboard_reader(session: Session, monkeypatch) -> None:
     calls = []

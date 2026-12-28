@@ -2848,6 +2848,10 @@ msgstr ""
 msgid "NumPy (nullable)"
 msgstr ""
 
+#: datacook/engine/ops/base.py:661
+msgid "pandas default"
+msgstr ""
+
 #: datacook/app/widgets/sampledialog.py:152
 msgid "Local"
 msgstr ""

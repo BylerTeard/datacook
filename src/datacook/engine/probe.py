@@ -478,12 +478,38 @@ def _detect_comment_rows(
         data_cols = Counter(data_counts).most_common(1)[0][0]
         if data_cols < 2:  # noqa: PLR2004
             continue
-        # A full-width line like `#id,name,val` can be the header even after a comment.
-        for i, line in enumerate(non_empty[:leading]):
-            if _row_counts([line], sep, quotechar, escapechar, doublequote) == [data_cols]:
-                return positions[i] if i else None
-        return positions[leading]
+        # Full-width lines right above the data (`#id,name,val`) are the header, not comments.
+        start = leading
+        while start and _row_counts(
+            [non_empty[start - 1]], sep, quotechar, escapechar, doublequote
+        ) == [data_cols]:
+            start -= 1
+        return positions[start] if start else None
     return None
+
+
+def _skip_comment_block(
+    lines: list[str], quotechar: str, escapechar: str | None, doublequote: bool
+) -> list[str]:
+    """The lines after a possible comment block, to detect the delimiter on.
+
+    A leading `;` can also be the header of a table whose first column has no name (pandas
+    writes its index like this: `;a;b`): right above the data, with as many `;` columns.
+    Two columns are not enough to tell it from `; text`, so then no space may follow.
+    """
+
+    def first_without(markers: tuple[str, ...]) -> int:
+        return next((i for i, s in enumerate(lines) if not s.lstrip().startswith(markers)), 0)
+
+    start = first_without(_COMMENT_MARKERS)
+    header = lines[start - 1] if start else ""
+    if header.startswith(";"):
+        counts = _row_counts(lines[start:], ";", quotechar, escapechar, doublequote)
+        columns = Counter(counts).most_common(1)[0][0] if counts else 0
+        same = _row_counts([header], ";", quotechar, escapechar, doublequote) == [columns]
+        if same and (columns > 2 or not header[1:2].isspace()):  # noqa: PLR2004
+            start -= 1
+    return lines[start:]
 
 
 def _detect_skiprows(  # noqa: PLR0911
@@ -758,16 +784,8 @@ def detect_csv(
     else:
         # Try without the possible preamble first. A leading `;` can otherwise win
         # as a delimiter when the same marker also appears in the data.
-        start = next(
-            (
-                i
-                for i, line in enumerate(non_empty)
-                if not line.lstrip().startswith(_COMMENT_MARKERS)
-            ),
-            0,
-        )
         sep = _detect_delimiter(
-            non_empty[start:],
+            _skip_comment_block(non_empty, quotechar, escapechar, doublequote),
             suffix,
             quotechar=quotechar,
             escapechar=escapechar,
