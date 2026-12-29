@@ -554,7 +554,7 @@ wheels = [
 
 [[package]]
 name = "datacook-app"
-version = "2.25.0"
+version = "2.26.0"
 source = { editable = "." }
 default-groups = ["dev", "docs", "lint"]
 dependencies = [
